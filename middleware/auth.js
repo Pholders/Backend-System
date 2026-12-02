@@ -8,6 +8,25 @@ const Session = require('../models/Session');
  * Also validates active session
  */
 
+/**
+ * The routes a profile-incomplete (limited) Google login may use: finishing
+ * the profile and logging out. Matched on the path, so it works under both
+ * /api/users and /api/auth.
+ */
+const PROFILE_INCOMPLETE_ALLOWED = [/\/auth\/complete-profile$/, /\/logout$/];
+
+function isAllowedWhileProfileIncomplete(req) {
+  const path = (req.originalUrl || req.url || '').split('?')[0].replace(/\/+$/, '');
+  return PROFILE_INCOMPLETE_ALLOWED.some((pattern) => pattern.test(path));
+}
+
+const PROFILE_INCOMPLETE_BODY = {
+  success: false,
+  code: 'PROFILE_INCOMPLETE',
+  message: 'Please complete your profile to continue.',
+  error: { code: 'PROFILE_INCOMPLETE', message: 'Please complete your profile to continue.' }
+};
+
 const authMiddleware = async (req, res, next) => {
   try {
     const authHeader = req.headers.authorization;
@@ -71,7 +90,14 @@ const authMiddleware = async (req, res, next) => {
     // req.session.touch() when the response is sent.
     req.user = decoded;
     req.authSession = session;
-    
+
+    // A Google sign-up that hasn't given its phone, ID/passport and
+    // nationality yet gets a limited token: it may only complete the
+    // profile or log out.
+    if (decoded.profile_incomplete && !isAllowedWhileProfileIncomplete(req)) {
+      return res.status(403).json(PROFILE_INCOMPLETE_BODY);
+    }
+
     console.log('[AUTH] ✅ Authentication successful');
     next();
     

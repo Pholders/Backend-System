@@ -179,6 +179,16 @@ class User {
   }
 
   /**
+   * Find user by Firebase Authentication UID (set by Google sign-in from
+   * the mobile app). Uncached.
+   */
+  static async findByFirebaseUid(firebaseUid) {
+    if (!firebaseUid) return undefined;
+    const result = await query('SELECT * FROM patients WHERE firebase_uid = $1', [firebaseUid]);
+    return result.rows[0];
+  }
+
+  /**
    * Find user by OAuth provider
    */
   static async findByOAuthProvider(provider, providerId) {

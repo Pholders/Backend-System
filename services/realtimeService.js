@@ -63,6 +63,8 @@ function init(httpServer, { corsOrigin } = {}) {
       const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
       const session = await Session.findByTokenHash(tokenHash);
       if (!session) return next(new Error('Session expired or revoked'));
+      // A limited Google login (profile not completed) gets no live updates.
+      if (decoded.profile_incomplete) return next(new Error('Profile incomplete'));
 
       socket.user = decoded;
       return next();

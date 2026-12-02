@@ -196,7 +196,7 @@ Google OAuth callback. Handled automatically — browser is redirected with toke
 ---
 
 ### POST `/users/auth/firebase`
-Google sign-in **and** sign-up from the mobile app. The app signs in to Firebase with Google and sends Firebase's ID token. The backend verifies it (needs `FIREBASE_PROJECT_ID`), then signs in the patient with that Google account, links it to an existing account with the same email (case-insensitive), or creates a new patient. Same Google account ID as the web flow above, so both find the same patient.
+Google sign-in **and** sign-up from the mobile app. The app signs in to Firebase with Google and sends Firebase's ID token. The backend verifies it (needs `FIREBASE_PROJECT_ID`), then signs in the patient with that Google account, links it to an existing account with the same email (case-insensitive), or creates a new patient. Same Google account ID as the web flow above, so both find the same patient. The Firebase user ID is saved as `patients.firebase_uid` (unique) on every sign-up, link and sign-in, so patients can be matched to Firebase Authentication's user list.
 
 **Request Body**
 ```json
@@ -216,7 +216,9 @@ Google sign-in **and** sign-up from the mobile app. The app signs in to Firebase
   }
 }
 ```
-`profile_complete` is `false` until phone, ID/passport number and nationality are saved with `/users/auth/complete-profile`.
+`profile_complete` is `false` until first name, last name, phone, ID/passport number and nationality are all saved with `/users/auth/complete-profile`; `missing_fields` lists the ones still missing.
+
+While the profile is incomplete the login is **limited**: the access token carries `profile_incomplete: true`, there is no refresh token, and every authenticated route (including medications and live updates) answers `403 PROFILE_INCOMPLETE` except `/users/auth/complete-profile` and `/users/logout`.
 
 **Errors** (`error.code`): `400 VALIDATION_ERROR` (no `id_token`), `401 INVALID_FIREBASE_TOKEN` (invalid/expired token, not a Google sign-in, or unverified email), `403 ACCOUNT_DISABLED`, `409 ACCOUNT_LINKED_ELSEWHERE`, `423 ACCOUNT_FROZEN`, `503 FIREBASE_NOT_CONFIGURED`.
 
@@ -225,11 +227,13 @@ Needs the migration `npm run migrate:firebase-auth` once.
 ---
 
 ### POST `/users/auth/complete-profile`
-Complete profile after OAuth signup (first-time Google login).
+Complete profile after OAuth signup (first-time Google login). Same checks as signup: all of first name, last name, phone, ID/passport and nationality are required (`first_name`/`last_name` may be left out only if the account already has them), a South African ID must be 13 digits, and the phone must have at least 7 digits. Called with the limited token from `/users/auth/firebase`, it ends that session and returns a full login (`user`, `tokens` with a refresh token, `session`, `profile_complete: true`).
 
 **Request Body**
 ```json
 {
+  "first_name": "Jane",
+  "last_name": "Doe",
   "phone": "0821234567",
   "id_passport_number": "9001015009087",
   "nationality": "South African"

@@ -26,6 +26,12 @@ async function medicationAuth(req, res, next) {
         error: { code: 'FORBIDDEN', message: 'Only patients can manage medications.' }
       });
     }
+    // A limited Google login (profile not completed) can't use medications.
+    if (user.profile_incomplete) {
+      return res.status(403).json({
+        error: { code: 'PROFILE_INCOMPLETE', message: 'Please complete your profile to continue.' }
+      });
+    }
 
     await Session.updateLastActivity(session.id);
     req.user = user;
