@@ -195,6 +195,35 @@ Google OAuth callback. Handled automatically — browser is redirected with toke
 
 ---
 
+### POST `/users/auth/firebase`
+Google sign-in **and** sign-up from the mobile app. The app signs in to Firebase with Google and sends Firebase's ID token. The backend verifies it (needs `FIREBASE_PROJECT_ID`), then signs in the patient with that Google account, links it to an existing account with the same email (case-insensitive), or creates a new patient. Same Google account ID as the web flow above, so both find the same patient.
+
+**Request Body**
+```json
+{ "id_token": "<Firebase ID token>" }
+```
+
+**Response `200`**: same as `/users/login`, plus `profile_complete`:
+```json
+{
+  "success": true,
+  "message": "Login successful",
+  "data": {
+    "user": { "id": 1, "first_name": "Jane", "last_name": "Doe", "email": "jane@gmail.com", "phone": null },
+    "tokens": { "accessToken": "...", "refreshToken": "...", "expiresIn": 86400 },
+    "session": { "id": 10, "expiresAt": "..." },
+    "profile_complete": false
+  }
+}
+```
+`profile_complete` is `false` until phone, ID/passport number and nationality are saved with `/users/auth/complete-profile`.
+
+**Errors** (`error.code`): `400 VALIDATION_ERROR` (no `id_token`), `401 INVALID_FIREBASE_TOKEN` (invalid/expired token, not a Google sign-in, or unverified email), `403 ACCOUNT_DISABLED`, `409 ACCOUNT_LINKED_ELSEWHERE`, `423 ACCOUNT_FROZEN`, `503 FIREBASE_NOT_CONFIGURED`.
+
+Needs the migration `npm run migrate:firebase-auth` once.
+
+---
+
 ### POST `/users/auth/complete-profile`
 Complete profile after OAuth signup (first-time Google login).
 

@@ -162,6 +162,43 @@ router.get('/auth/google/callback', UserController.googleAuthCallback);
 
 /**
  * @swagger
+ * /api/users/auth/firebase:
+ *   post:
+ *     summary: Google sign-in / sign-up from the mobile app (Firebase ID token)
+ *     description: >
+ *       Verifies a Firebase ID token from Google sign-in, then signs in the
+ *       patient with that Google account, links it to an existing account
+ *       with the same email, or creates a new patient. Replies like /login,
+ *       plus profile_complete (false until /auth/complete-profile is called).
+ *     tags: [Google OAuth]
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [id_token]
+ *             properties:
+ *               id_token:
+ *                 type: string
+ *     responses:
+ *       200:
+ *         description: Signed in (new or existing patient)
+ *       400:
+ *         description: id_token missing (VALIDATION_ERROR)
+ *       401:
+ *         description: Token invalid, not Google, or email unverified (INVALID_FIREBASE_TOKEN)
+ *       403:
+ *         description: Account inactive (ACCOUNT_DISABLED)
+ *       423:
+ *         description: Account frozen (ACCOUNT_FROZEN)
+ *       503:
+ *         description: FIREBASE_PROJECT_ID not set (FIREBASE_NOT_CONFIGURED)
+ */
+router.post('/auth/firebase', preventAuthenticated, UserController.firebaseLogin);
+
+/**
+ * @swagger
  * /api/users/auth/complete-profile:
  *   post:
  *     summary: Complete OAuth profile for new users

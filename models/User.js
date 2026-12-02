@@ -166,6 +166,19 @@ class User {
   }
 
   /**
+   * Find user by email ignoring case (signup stores emails as typed, while
+   * Google gives them in lower case). Uncached. Oldest account first if
+   * case variants exist.
+   */
+  static async findByEmailIgnoringCase(email) {
+    const result = await query(
+      'SELECT * FROM patients WHERE LOWER(email) = LOWER($1) ORDER BY id LIMIT 1',
+      [email]
+    );
+    return result.rows[0];
+  }
+
+  /**
    * Find user by OAuth provider
    */
   static async findByOAuthProvider(provider, providerId) {

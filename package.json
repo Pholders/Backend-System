@@ -15,6 +15,7 @@
     "migrate:nationality": "node config/addNationalityField.js",
     "migrate:oauth": "node config/addOAuthSupport.js",
     "migrate:remove-oauth": "node config/removeOAuthSupport.js",
+    "migrate:firebase-auth": "node config/addFirebaseAuthSupport.js",
     "migrate:geolocation": "node config/addGeolocationSupport.js",
     "migrate:doctor-geolocation": "node config/addGeolocationToDoctors.js",
     "migrate:refresh-tokens": "node config/createRefreshTokens.js",
