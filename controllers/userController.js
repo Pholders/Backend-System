@@ -187,11 +187,29 @@ class UserController {
   }
 
   /**
+   * Whether a patient has everything signup asks for. Google sign-ups start
+   * without phone, ID/passport and nationality (and sometimes a last name).
+   */
+  static isProfileComplete(user) {
+    return UserController.missingProfileFields(user).length === 0;
+  }
+
+  /** The signup fields this patient hasn't given yet. */
+  static missingProfileFields(user) {
+    return ['first_name', 'last_name', 'phone', 'id_passport_number', 'nationality']
+      .filter((field) => !String(user[field] ?? '').trim());
+  }
+
+  /**
    * Signs a patient in: a 24h access token, a session holding its hash, and
    * a refresh token. Returns the `data` body shared by password and Google
    * login. Strips password_hash from `user`.
+   *
+   * With `profileIncomplete`, the token is marked so authMiddleware only
+   * lets it complete the profile or log out, and no refresh token is given:
+   * the patient gets full access only after /auth/complete-profile.
    */
-  static async issuePatientLogin(req, user) {
+  static async issuePatientLogin(req, user, { profileIncomplete = false } = {}) {
     const ipAddress = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket.remoteAddress;
     const userAgent = req.headers['user-agent'];
 
@@ -202,7 +220,8 @@ class UserController {
       {
         id: user.id,
         email: user.email,
-        role: 'patient'
+        role: 'patient',
+        ...(profileIncomplete ? { profile_incomplete: true } : {})
       },
       process.env.JWT_SECRET,
       { expiresIn: '24h' }
@@ -224,14 +243,16 @@ class UserController {
       deviceInfo
     );
 
-    // Generate refresh token
-    const refreshTokenData = await RefreshToken.create(user.id, 'patient', userAgent);
+    // Generate refresh token (not for a limited, profile-incomplete login)
+    const refreshTokenData = profileIncomplete
+      ? null
+      : await RefreshToken.create(user.id, 'patient', userAgent);
 
     return {
       user,
       tokens: {
         accessToken,
-        refreshToken: refreshTokenData.token,
+        refreshToken: refreshTokenData ? refreshTokenData.token : null,
         expiresIn: 86400 // 24 hours
       },
       session: {
@@ -1551,14 +1572,29 @@ class UserController {
 
     try {
       const picture = claims.picture || null;
+      // Firebase Authentication's ID for this user, stored on the patient so
+      // they can be matched to Firebase's user list.
+      const firebaseUid = claims.uid;
 
-      // 1. Already signed in with this Google account before (app or web).
-      let user = await User.findByOAuthProvider('google', googleId);
+      // 1. Signed in before: by Firebase UID (app), else by Google account
+      //    (app or the web Google flow).
+      let user =
+        (await User.findByFirebaseUid(firebaseUid)) ||
+        (await User.findByOAuthProvider('google', googleId));
 
       if (user) {
+        const changes = {};
+        if (user.firebase_uid !== firebaseUid) changes.firebase_uid = firebaseUid;
+        if (user.oauth_provider_id !== googleId) {
+          changes.oauth_provider = 'google';
+          changes.oauth_provider_id = googleId;
+        }
         if (picture && picture !== user.oauth_profile_picture) {
-          await User.update(user.id, { oauth_profile_picture: picture });
-          user.oauth_profile_picture = picture;
+          changes.oauth_profile_picture = picture;
+        }
+        if (Object.keys(changes).length > 0) {
+          const updated = await User.update(user.id, changes);
+          if (updated) user = updated;
         }
       } else {
         // 2. An account with this email (e.g. signed up with a password):
@@ -1572,7 +1608,8 @@ class UserController {
           const linked = await User.update(user.id, {
             oauth_provider: 'google',
             oauth_provider_id: googleId,
-            oauth_profile_picture: picture || user.oauth_profile_picture || null
+            oauth_profile_picture: picture || user.oauth_profile_picture || null,
+            firebase_uid: firebaseUid
           });
           if (linked) user = linked;
           if (user.email_verified === false) {
@@ -1595,6 +1632,10 @@ class UserController {
             id_passport_number: null,
             nationality: null
           });
+          // Set separately: createOAuthUser is shared with the web Google
+          // flow, which has no Firebase UID.
+          const withUid = await User.update(user.id, { firebase_uid: firebaseUid });
+          if (withUid) user = withUid;
 
           try {
             await NotificationPreferences.ensureForPatient(user.id);
@@ -1615,15 +1656,18 @@ class UserController {
         return reject(423, 'ACCOUNT_FROZEN', 'Your account is frozen. Please use the unfreeze link sent to your email to restore access.');
       }
 
-      const profileComplete = Boolean(user.phone && user.id_passport_number && user.nationality);
-      const loginData = await UserController.issuePatientLogin(req, user);
+      const missingFields = UserController.missingProfileFields(user);
+      const profileComplete = missingFields.length === 0;
+      const loginData = await UserController.issuePatientLogin(req, user, {
+        profileIncomplete: !profileComplete
+      });
 
       await AuditLog.logSecurityEvent(req, user.id, 'patient', email, 'google_login', 'success', null);
 
       return res.status(200).json({
         success: true,
         message: 'Login successful',
-        data: { ...loginData, profile_complete: profileComplete }
+        data: { ...loginData, profile_complete: profileComplete, missing_fields: missingFields }
       });
     } catch (error) {
       console.error('Firebase login error:', error);
@@ -1777,51 +1821,80 @@ class UserController {
   static async completeOAuthProfile(req, res) {
     try {
       const userId = req.user.id;
-      const { phone, id_passport_number, nationality } = req.body;
+      const trim = (value) => (typeof value === 'string' ? value.trim() : '');
+      const phone = trim(req.body.phone);
+      const idPassportNumber = trim(req.body.id_passport_number);
+      const nationality = trim(req.body.nationality);
+      const fail = (status, code, message, extra = {}) =>
+        res.status(status).json({ success: false, code, message, error: { code, message }, ...extra });
 
-      // Validate required fields
-      if (!phone || !id_passport_number || !nationality) {
-        return res.status(400).json({
-          success: false,
-          message: 'Phone, ID/Passport number, and nationality are required',
-          requiredFields: ['phone', 'id_passport_number', 'nationality']
-        });
+      const current = await User.findById(userId);
+      if (!current) {
+        return fail(404, 'NOT_FOUND', 'User not found');
+      }
+
+      // Names: Google may not have given both, so they can be sent here.
+      // Each is required unless the account already has it.
+      const firstName = trim(req.body.first_name) || trim(current.first_name);
+      const lastName = trim(req.body.last_name) || trim(current.last_name);
+
+      // The same required fields as signup.
+      const missing = [];
+      if (!firstName) missing.push('first_name');
+      if (!lastName) missing.push('last_name');
+      if (!phone) missing.push('phone');
+      if (!idPassportNumber) missing.push('id_passport_number');
+      if (!nationality) missing.push('nationality');
+      if (missing.length > 0) {
+        return fail(400, 'VALIDATION_ERROR', `Missing required fields: ${missing.join(', ')}`, { requiredFields: missing });
       }
 
       // Validate nationality
       const validNationalities = ['South African', 'Other'];
       if (!validNationalities.includes(nationality)) {
-        return res.status(400).json({
-          success: false,
-          message: 'Nationality must be either "South African" or "Other"'
-        });
+        return fail(400, 'VALIDATION_ERROR', 'Nationality must be either "South African" or "Other"');
+      }
+      if (nationality === 'South African' && !/^\d{13}$/.test(idPassportNumber)) {
+        return fail(400, 'VALIDATION_ERROR', 'South African ID numbers must be exactly 13 digits.');
+      }
+      if (!/^\+?[\d\s-]{7,20}$/.test(phone) || phone.replace(/\D/g, '').length < 7) {
+        return fail(400, 'VALIDATION_ERROR', 'Enter a valid phone number.');
+      }
+      if (firstName.length > 100 || lastName.length > 100) {
+        return fail(400, 'VALIDATION_ERROR', 'Names must be 100 characters or fewer.');
       }
 
       // Check if ID/Passport already exists
-      const existingUserByIdPassport = await User.findByIdPassport(id_passport_number);
+      const existingUserByIdPassport = await User.findByIdPassport(idPassportNumber);
       if (existingUserByIdPassport && existingUserByIdPassport.id !== userId) {
-        return res.status(409).json({
-          success: false,
-          message: 'ID/Passport number already registered'
-        });
+        return fail(409, 'ID_PASSPORT_TAKEN', 'ID/Passport number already registered');
       }
 
       // Update user profile
       const updatedUser = await User.update(userId, {
+        first_name: firstName,
+        last_name: lastName,
         phone,
-        id_passport_number,
+        id_passport_number: idPassportNumber,
         nationality
       });
 
       if (!updatedUser) {
-        return res.status(404).json({
-          success: false,
-          message: 'User not found'
-        });
+        return fail(404, 'NOT_FOUND', 'User not found');
       }
 
       // Log profile completion
       await AuditLog.logSecurityEvent(req, userId, 'patient', updatedUser.email, 'oauth_profile_completed', 'success');
+
+      // A limited (profile-incomplete) Google login: end that session and
+      // sign the patient in properly, with a full token and refresh token.
+      let loginData = null;
+      if (req.user.profile_incomplete) {
+        if (req.authSession?.id) {
+          await Session.revoke(req.authSession.id, 'Profile completed');
+        }
+        loginData = await UserController.issuePatientLogin(req, updatedUser);
+      }
 
       delete updatedUser.password_hash;
 
@@ -1829,7 +1902,8 @@ class UserController {
         success: true,
         message: 'Profile completed successfully',
         data: {
-          user: updatedUser,
+          ...(loginData || { user: updatedUser }),
+          profile_complete: true,
           message: 'Your profile is now complete. You can now access all features.'
         }
       });

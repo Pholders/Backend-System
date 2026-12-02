@@ -21,9 +21,19 @@ const runMigration = async () => {
     ALTER TABLE patients
     ADD COLUMN IF NOT EXISTS oauth_provider VARCHAR(50),
     ADD COLUMN IF NOT EXISTS oauth_provider_id VARCHAR(255),
-    ADD COLUMN IF NOT EXISTS oauth_profile_picture TEXT;
+    ADD COLUMN IF NOT EXISTS oauth_profile_picture TEXT,
+    ADD COLUMN IF NOT EXISTS firebase_uid VARCHAR(128);
   `);
-  console.log('OAuth columns present');
+  console.log('OAuth and firebase_uid columns present');
+
+  // One patient per Firebase user. Partial, so the many patients without
+  // one don't clash.
+  await query(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_patients_firebase_uid
+    ON patients(firebase_uid)
+    WHERE firebase_uid IS NOT NULL;
+  `);
+  console.log('Unique firebase_uid index present');
 
   await query(`
     ALTER TABLE patients
