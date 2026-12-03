@@ -2234,6 +2234,9 @@ router.get('/doctor/notifications', authMiddleware, requireRole('doctor'), Docto
 router.patch('/doctor/notifications/read-all', authMiddleware, requireRole('doctor'), DoctorNotificationController.markAllRead);
 router.patch('/doctor/notifications/:id/read', authMiddleware, requireRole('doctor'), DoctorNotificationController.setRead);
 router.delete('/doctor/notifications/:id', authMiddleware, requireRole('doctor'), DoctorNotificationController.remove);
+// The browsers that show the doctor's notifications outside the portal.
+router.post('/doctor/push-token', authMiddleware, requireRole('doctor'), DoctorNotificationController.registerPushToken);
+router.delete('/doctor/push-token', authMiddleware, requireRole('doctor'), DoctorNotificationController.removePushToken);
 
 /**
  * Stripe Payment Routes (Enhanced Stripe Integration)

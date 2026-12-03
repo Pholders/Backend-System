@@ -6,6 +6,7 @@ const AccountDeletionToken = require('../models/AccountDeletionToken');
 const ActionToken = require('../models/ActionToken');
 const Notification = require('../models/Notification');
 const DoctorNotification = require('../models/DoctorNotification');
+const DoctorPushToken = require('../models/DoctorPushToken');
 const Admin = require('../models/Admin');
 const AdminNotification = require('../models/AdminNotification');
 const NotificationPreferences = require('../models/NotificationPreferences');
@@ -112,6 +113,7 @@ const initializeDatabase = async () => {
     // Notifications stack
     await Notification.createTable();
     await DoctorNotification.createTable();
+    await DoctorPushToken.createTable();
     await NotificationPreferences.createTable();
     await DeviceToken.createTable();
     await DeviceToken.addDeviceTokenColumns();

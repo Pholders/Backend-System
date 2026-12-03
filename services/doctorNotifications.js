@@ -8,6 +8,8 @@
 const DoctorNotification = require('../models/DoctorNotification');
 const Appointment = require('../models/Appointment');
 const Prescription = require('../models/Prescription');
+const DoctorPushToken = require('../models/DoctorPushToken');
+const pushService = require('./pushService');
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -57,6 +59,41 @@ function preferencesProblem(value) {
   return null;
 }
 
+/**
+ * Shows a notification in each browser the doctor switched notifications on
+ * in, so it reaches them outside the portal. Best-effort and never throws:
+ * the inbox row is what counts. Tokens FCM no longer knows are dropped.
+ * Clicking it opens the Notification Centre.
+ */
+async function pushToBrowsers(doctorId, notification) {
+  if (!doctorId || !notification) return [];
+  try {
+    const tokens = await DoctorPushToken.tokensForDoctor(doctorId);
+    if (tokens.length === 0) return [];
+    const results = await pushService.sendToTokens(tokens, {
+      title: notification.title,
+      body: notification.body,
+      data: {
+        notificationId: notification.id,
+        type: notification.type,
+        link: '/doctor/notifications',
+      },
+      webpush: {
+        notification: { icon: '/icons/Icon-192.png' },
+      },
+    });
+    await Promise.all(
+      results
+        .filter((r) => r.invalidToken)
+        .map((r) => DoctorPushToken.removeInvalid(r.token).catch(() => {}))
+    );
+    return results;
+  } catch (error) {
+    console.error('Doctor push error (non-blocking):', error.message);
+    return [];
+  }
+}
+
 async function send(doctorId, type, title, body, data, preference) {
   if (!doctorId) return null;
   try {
@@ -64,7 +101,10 @@ async function send(doctorId, type, title, body, data, preference) {
       const choices = await DoctorNotification.preferencesFor(doctorId);
       if (choices[preference] === false) return null;
     }
-    return await DoctorNotification.create({ doctor_id: doctorId, type, title, body, data });
+    const notification = await DoctorNotification.create({ doctor_id: doctorId, type, title, body, data });
+    // Not awaited: whatever called this is not kept waiting on FCM.
+    pushToBrowsers(doctorId, notification);
+    return notification;
   } catch (error) {
     console.error('Doctor notification error (non-blocking):', error.message);
     return null;
@@ -164,7 +204,10 @@ async function reviewReceived(review) {
       body,
       data,
     });
-    if (replaced) return replaced;
+    if (replaced) {
+      pushToBrowsers(review.doctor_id, replaced);
+      return replaced;
+    }
   } catch (error) {
     console.error('Doctor notification error (non-blocking):', error.message);
     return null;
@@ -174,6 +217,7 @@ async function reviewReceived(review) {
 
 module.exports = {
   PREFERENCE_KEYS,
+  pushToBrowsers,
   preferencesProblem,
   when,
   bookingConfirmed,
