@@ -28,6 +28,8 @@ const { runMigration: createStoredFilesTable } = require('./createStoredFilesTab
 const { runMigration: createPatientMedicationTables } = require('./createPatientMedicationTables');
 const { runMigration: createMedicationDosesTable } = require('./createMedicationDosesTable');
 const { runMigration: addAppointmentDayBeforeReminder } = require('./addAppointmentDayBeforeReminder');
+const { runMigration: addMedicationRefillReminder } = require('./addMedicationRefillReminder');
+const addFirebaseAuthSupport = require('./addFirebaseAuthSupport');
 const { runMigration: fixAppointmentReminderHistory } = require('./fixAppointmentReminderHistory');
 const { runMigration: createMedicalHistoryTables } = require('./createMedicalHistoryTables');
 const { runMigration: fixStoredImageUrls } = require('./fixStoredImageUrls');
@@ -130,6 +132,10 @@ const initializeDatabase = async () => {
     // Add profile/security columns to patients
     await addProfileSecurityColumns();
 
+    // Google sign-in from the mobile app: patients without a password, phone
+    // or ID until they complete their profile. Safe to run every start.
+    await addFirebaseAuthSupport();
+
     // Add pending_payment status to appointments
     await addPendingPaymentStatus();
 
@@ -158,6 +164,9 @@ const initializeDatabase = async () => {
 
     // Scheduled doses behind medication reminders and adherence
     await createMedicationDosesTable();
+
+    // The refill date each medication was last reminded for (jobs/refillReminders.js)
+    await addMedicationRefillReminder();
 
     // Orders v1 (orders table, status history, link claims to orders, add 'order' notification type)
     await createOrdersTables();

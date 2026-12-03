@@ -225,8 +225,10 @@ class PharmacyClaimRoutingController {
       const result = await PharmacyRoutingService.recordClaimResponse(
         routingId,
         true,
-        notes || 'Claim accepted by pharmacy'
+        notes || 'Claim accepted by pharmacy',
+        { pharmacyId: req.user.id }
       );
+      if (!result) return PharmacyClaimRoutingController.claimNotFound(res);
 
       return res.status(200).json({
         status: 'success',
@@ -240,6 +242,17 @@ class PharmacyClaimRoutingController {
         message: 'Error accepting claim'
       });
     }
+  }
+
+  /**
+   * A pharmacy may answer only claims routed to it, and only once. The same
+   * 404 either way, so other pharmacies' claim IDs can't be probed.
+   */
+  static claimNotFound(res) {
+    return res.status(404).json({
+      status: 'error',
+      message: 'Claim not found or already answered'
+    });
   }
 
   /**
@@ -260,8 +273,10 @@ class PharmacyClaimRoutingController {
       const result = await PharmacyRoutingService.recordClaimResponse(
         routingId,
         false,
-        reason
+        reason,
+        { pharmacyId: req.user.id }
       );
+      if (!result) return PharmacyClaimRoutingController.claimNotFound(res);
 
       return res.status(200).json({
         status: 'success',
