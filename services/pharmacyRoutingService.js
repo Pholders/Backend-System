@@ -1,4 +1,5 @@
 const { query } = require('../config/db');
+const notificationService = require('./notificationService');
 const { TIERS, TIER_RANK, tierOrderSql } = require('../config/tiers');
 const PharmacyGroup = require('../models/PharmacyGroup');
 const PharmacyAgreement = require('../models/PharmacyAgreement');
@@ -250,8 +251,18 @@ class PharmacyRoutingService {
   /**
    * Record claim response (acceptance/rejection)
    */
-  static async recordClaimResponse(routingId, accepted, reason = null) {
+  /**
+   * With `pharmacyId`, only that pharmacy's own claim is answered, and only
+   * once: a claim routed elsewhere, or already answered, returns null.
+   */
+  static async recordClaimResponse(routingId, accepted, reason = null, { pharmacyId = null } = {}) {
     try {
+      const params = [accepted, reason, routingId];
+      let ownClaimOnly = '';
+      if (pharmacyId != null) {
+        params.push(pharmacyId);
+        ownClaimOnly = `AND routed_to_pharmacy_id = $${params.length} AND accepted IS NULL`;
+      }
       const updateQuery = `
         UPDATE claim_routing_history
         SET
@@ -259,12 +270,19 @@ class PharmacyRoutingService {
           acceptance_reason = $2,
           claim_response_at = CURRENT_TIMESTAMP,
           response_time_seconds = EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - claim_sent_at))::INT
-        WHERE id = $3
+        WHERE id = $3 ${ownClaimOnly}
         RETURNING *
       `;
 
-      const result = await query(updateQuery, [accepted, reason, routingId]);
+      const result = await query(updateQuery, params);
       const routing = result.rows[0];
+      // Unknown, someone else's, or already answered: the controller answers 404.
+      if (!routing) return null;
+
+      // Tell the patient. Fire-and-forget: a failed push must not fail the response.
+      this.notifyPatientOfClaimResponse(routing).catch((error) =>
+        console.error('Notification error (non-blocking):', error.message)
+      );
 
       // If accepted, update compliance metrics
       if (accepted) {
@@ -280,6 +298,48 @@ class PharmacyRoutingService {
       console.error('❌ Error recording claim response:', error);
       throw error;
     }
+  }
+
+  /**
+   * Push the pharmacy's answer to the patient whose prescription it is.
+   */
+  static async notifyPatientOfClaimResponse(routing) {
+    const found = await query(
+      `SELECT p.patient_id, p.prescription_number, ph.pharmacy_name
+       FROM prescriptions p
+       LEFT JOIN pharmacies ph ON ph.id = $2
+       WHERE p.id = $1`,
+      [routing.prescription_id, routing.routed_to_pharmacy_id]
+    );
+    const row = found.rows[0];
+    if (!row || !row.patient_id) return null;
+
+    const pharmacy = row.pharmacy_name || 'The pharmacy';
+    const rx = row.prescription_number ? `prescription ${row.prescription_number}` : 'your prescription';
+    const message = routing.accepted
+      ? {
+        title: 'Pharmacy accepted your prescription',
+        body: `${pharmacy} accepted ${rx} and will prepare your medication.`,
+      }
+      : {
+        title: 'Pharmacy declined your prescription',
+        body: `${pharmacy} couldn't take ${rx}`
+          + `${routing.acceptance_reason ? `: ${routing.acceptance_reason}` : '.'}`
+          + `${routing.acceptance_reason && !/[.!?]$/.test(routing.acceptance_reason) ? '.' : ''}`
+          + ' You can send it to another pharmacy.',
+      };
+
+    return notificationService.sendToPatient({
+      patientId: row.patient_id,
+      type: 'prescription',
+      ...message,
+      data: {
+        action: 'view_prescription',
+        prescriptionId: routing.prescription_id,
+        routingId: routing.id,
+        accepted: Boolean(routing.accepted),
+      },
+    });
   }
 
   /**

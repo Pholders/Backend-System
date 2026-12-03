@@ -9,6 +9,7 @@ const DigitalSignatureService = require('../services/digitalSignatureService');
 const QRCodeService = require('../services/qrCodeService');
 const PatientHandoffService = require('../services/patientHandoffService');
 const EmailService = require('../services/emailService');
+const notificationService = require('../services/notificationService');
 const PrescriptionPdfService = require('../services/prescriptionPdfService');
 const storage = require('../services/storage');
 const { pool } = require('../config/db');
@@ -417,6 +418,17 @@ class PrescriptionController {
         // not returned either, rather than handing out a dead link.
         console.error('❌ Could not store QR access token:', qrError.message);
       }
+
+      // Tell the patient their prescription is ready. Fire-and-forget: a
+      // failed push must not fail the signing.
+      notificationService.sendToPatient({
+        patientId: prescription.patient_id,
+        type: 'prescription',
+        title: 'New prescription',
+        body: `${prescription.prescriber_name ? `Dr. ${prescription.prescriber_name}` : 'Your doctor'} `
+          + `has issued prescription ${prescription.prescription_number}. You can take it to a pharmacy now.`,
+        data: { action: 'view_prescription', prescriptionId: prescription.id },
+      }).catch((err) => console.error('Notification error (non-blocking):', err.message));
 
       res.status(200).json({
         success: true,
@@ -1118,6 +1130,16 @@ class PrescriptionController {
 
       // Revoke prescription
       await Prescription.revoke(prescriptionId, revokeReason);
+
+      // Push before the email, so a failed email doesn't stop it.
+      notificationService.sendToPatient({
+        patientId: prescription.patient_id,
+        type: 'prescription',
+        title: 'Prescription cancelled',
+        body: `${prescription.prescriber_name ? `Dr. ${prescription.prescriber_name}` : 'Your doctor'} `
+          + `cancelled prescription ${prescription.prescription_number}: ${revokeReason}`,
+        data: { action: 'view_prescription', prescriptionId: prescription.id },
+      }).catch((err) => console.error('Notification error (non-blocking):', err.message));
 
       // Send notification to patient
       await EmailService.sendEmail({

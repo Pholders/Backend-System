@@ -49,6 +49,7 @@ const swaggerSpecs = require('./config/swagger');
 const notificationTriggers = require('./jobs/notificationTriggers');
 const adminOverdueOrders = require('./jobs/adminOverdueOrders');
 const medicationReminders = require('./jobs/medicationReminders');
+const refillReminders = require('./jobs/refillReminders');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -323,6 +324,9 @@ async function startServer() {
 
     // Medication dose reminders, missed doses and adherence (every 5 minutes).
     medicationReminders.start();
+
+    // Refill reminders the day before next_refill_date (every 30 minutes, from 09:00).
+    refillReminders.start();
   } catch (error) {
     console.error('❌ Failed to start server:', error);
     process.exit(1);
@@ -339,6 +343,7 @@ process.on('SIGTERM', () => {
   ReminderSchedulerService.stop();
   adminOverdueOrders.stop();
   medicationReminders.stop();
+  refillReminders.stop();
   notificationTriggers.stop();
   
   pool.end(() => {

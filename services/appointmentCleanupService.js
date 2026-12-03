@@ -6,6 +6,7 @@
 
 const Appointment = require('../models/Appointment');
 const StripeService = require('./stripeService');
+const notificationService = require('./notificationService');
 
 class AppointmentCleanupService {
   static intervalId = null;
@@ -90,8 +91,10 @@ class AppointmentCleanupService {
         // either way the booking must stay. A processing one is retried next run.
         if (outcome === 'completed' || outcome === 'processing') continue;
 
-        if (await Appointment.cancelIfPendingPayment(id)) {
+        const cancelled = await Appointment.cancelIfPendingPayment(id);
+        if (cancelled) {
           cancelledCount++;
+          AppointmentCleanupService.notifyCancelled(cancelled, timeoutMinutes);
         }
       } catch (error) {
         // Leave the appointment alone if we couldn't confirm its payment is dead
@@ -100,6 +103,30 @@ class AppointmentCleanupService {
     }
 
     return cancelledCount;
+  }
+
+  /**
+   * Tell the patient their unpaid booking was released, so they aren't
+   * surprised when the slot is gone. Fire-and-forget.
+   */
+  static notifyCancelled(appointment, timeoutMinutes) {
+    // pg reads a DATE as local midnight, so use the local parts: toISOString
+    // would shift it a day on a server east of UTC.
+    const d = appointment.appointment_date;
+    const pad = (n) => String(n).padStart(2, '0');
+    const date = d instanceof Date
+      ? `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+      : String(d || '').slice(0, 10);
+    const time = String(appointment.time_slot || '').slice(0, 5);
+    const when = [date, time].filter(Boolean).join(' at ');
+    notificationService.sendToPatient({
+      patientId: appointment.patient_id,
+      type: 'appointment',
+      title: 'Booking cancelled: payment not completed',
+      body: `Your booking${when ? ` for ${when}` : ''} was cancelled because payment wasn't `
+        + `completed within ${timeoutMinutes} minutes. You can book again any time.`,
+      data: { action: 'view_appointment', appointmentId: appointment.id, status: 'cancelled' },
+    }).catch((err) => console.error('Notification error (non-blocking):', err.message));
   }
 
   /**
