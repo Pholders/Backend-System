@@ -10,6 +10,7 @@ const RefreshToken = require('../models/RefreshToken');
 const PasswordValidator = require('../utils/passwordValidator');
 const emailService = require('../services/emailService');
 const doctorNotifications = require('../services/doctorNotifications');
+const notificationService = require('../services/notificationService');
 
 /**
  * Pharmacy Controller
@@ -715,6 +716,17 @@ class PharmacyController {
       }
 
       doctorNotifications.prescriptionDispensed(result.data.id, pharmacyName);
+
+      // Tell the patient too. Fire-and-forget: a failed push must not fail
+      // the dispense.
+      notificationService.sendToPatient({
+        patientId: result.data.patient_id,
+        type: 'prescription',
+        title: 'Your medication has been dispensed',
+        body: `${pharmacyName || 'Your pharmacy'} has dispensed prescription `
+          + `${result.data.prescription_number}. Your medication schedule is now active.`,
+        data: { action: 'view_prescription', prescriptionId: result.data.id, pharmacyId },
+      }).catch((err) => console.error('Notification error (non-blocking):', err.message));
 
       res.status(200).json({
         success: true,
