@@ -1,4 +1,6 @@
 const AdminRecords = require('../models/AdminRecords');
+const Order = require('../models/Order');
+const orderStateMachine = require('../services/orderStateMachine');
 const AdminNotification = require('../models/AdminNotification');
 const AuditLog = require('../models/AuditLog');
 const Session = require('../models/Session');
@@ -187,6 +189,62 @@ class AdminRecordsController {
     const order = await AdminRecords.getOrder(parse.param(req.params.orderId, 'order'));
     if (!order) return notFound(res, 'Order');
     ok(res, 'Order retrieved', order);
+  });
+
+  /**
+   * PATCH /api/users/admin/orders/:orderId/cancel
+   * Body: { reason, notify_patient? }
+   *
+   * The admin override for an order nobody else can close, such as one
+   * left pending after its prescription was dispensed another way. The
+   * state machine records it as cancelled by an admin, the reason goes on
+   * the order and its history, and the pharmacy's queue updates in real time.
+   * notify_patient (default true) set to false skips the patient's message,
+   * for clean-up the patient should not hear about.
+   */
+  static cancelOrder = handle('order cancellation', async (req, res) => {
+    const id = parse.param(req.params.orderId, 'order');
+    const body = req.body || {};
+    const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
+    if (!reason) throw new BadRequest('reason is required');
+    if (reason.length > 500) throw new BadRequest('reason must be 500 characters or fewer');
+    const notifyPatient = parse.bool(body.notify_patient, 'notify_patient') ?? true;
+
+    const order = await Order.findById(id);
+    if (!order) return notFound(res, 'Order');
+
+    // Checked before writing the reason, so a refused cancel leaves no trace.
+    if (Order.TERMINAL_STATUSES.includes(order.status)) {
+      return res.status(409).json({
+        success: false,
+        code: 'ORDER_CLOSED',
+        message: `Order ${id} is already ${order.status} and cannot be cancelled.`,
+      });
+    }
+
+    await Order.updateFields(id, { cancellation_reason: reason });
+    try {
+      await orderStateMachine.transition({
+        orderId: id,
+        toStatus: 'cancelled',
+        actorType: 'admin',
+        actorId: req.user.id,
+        notes: reason,
+        notifyPatient,
+      });
+    } catch (error) {
+      if (error.name === 'TransitionError') {
+        return res.status(409).json({ success: false, code: error.code, message: error.message });
+      }
+      throw error;
+    }
+
+    await audit(
+      req,
+      'order_cancelled_by_admin',
+      `Order ${id}: ${order.status} -> cancelled${notifyPatient ? '' : ' (patient not notified)'}. ${reason}`
+    );
+    ok(res, 'Order cancelled', await AdminRecords.getOrder(id));
   });
 
   /* -------------------------------------------------------------- payments */

@@ -54,6 +54,7 @@ Every list takes `limit` (1-200, default 50) and `offset` and returns `total` ov
 |--------|----------|------|-------------|
 | GET | `/users/admin/orders` | Admin | List orders (`status`, `payment_type`, `pharmacy_id`, `patient_id`, `from`, `to`) |
 | GET | `/users/admin/orders/:orderId` | Admin | One order with its status history |
+| PATCH | `/users/admin/orders/:orderId/cancel` | Admin | Cancel a stuck order (`reason` required, `notify_patient` optional). Audit-logged |
 | GET | `/users/admin/payments` | Admin | List payments, with count and amount per status (`status`, `method`, `patient_id`, `doctor_id`, `from`, `to`) |
 | GET | `/users/admin/payments/:paymentId` | Admin | One payment |
 | GET | `/users/admin/appointments` | Admin | List appointments (`status`, `payment_status`, `doctor_id`, `patient_id`; `from`/`to` on the appointment date) |
