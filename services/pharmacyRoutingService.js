@@ -1,4 +1,6 @@
 const { query } = require('../config/db');
+const notificationService = require('./notificationService');
+const { TIERS, TIER_RANK, tierOrderSql } = require('../config/tiers');
 const PharmacyGroup = require('../models/PharmacyGroup');
 const PharmacyAgreement = require('../models/PharmacyAgreement');
 
@@ -97,17 +99,13 @@ class PharmacyRoutingService {
           p.delivery_available,
           p.delivery_radius,
           pg.tier,
-          pg.group_id,
+          ppm.group_id,
           ppm.is_primary,
           pa.commission_rate,
           pa.claim_response_time_hours,
           pa.dispensing_time_hours,
           pa.id as agreement_id,
-          CASE
-            WHEN pg.tier = 'premium' THEN 1
-            WHEN pg.tier = 'standard' THEN 2
-            ELSE 3
-          END as tier_rank,
+          ${tierOrderSql('pg.tier')} as tier_rank,
           -- Calculate distance
           SQRT(
             POW(CAST(p.latitude - $1 AS FLOAT), 2) +
@@ -188,8 +186,9 @@ class PharmacyRoutingService {
   static calculateRoutingScore(pharmacy, performance) {
     let score = 0;
 
-    // Tier weighting (40 points)
-    const tierScores = { premium: 40, standard: 25, basic: 10 };
+    // Tier weighting (40 points). Enterprise used to be missing here and
+    // scored like Basic.
+    const tierScores = { enterprise: 40, premium: 25, basic: 10 };
     score += tierScores[pharmacy.tier] || 10;
 
     // Performance score (40 points)
@@ -252,8 +251,18 @@ class PharmacyRoutingService {
   /**
    * Record claim response (acceptance/rejection)
    */
-  static async recordClaimResponse(routingId, accepted, reason = null) {
+  /**
+   * With `pharmacyId`, only that pharmacy's own claim is answered, and only
+   * once: a claim routed elsewhere, or already answered, returns null.
+   */
+  static async recordClaimResponse(routingId, accepted, reason = null, { pharmacyId = null } = {}) {
     try {
+      const params = [accepted, reason, routingId];
+      let ownClaimOnly = '';
+      if (pharmacyId != null) {
+        params.push(pharmacyId);
+        ownClaimOnly = `AND routed_to_pharmacy_id = $${params.length} AND accepted IS NULL`;
+      }
       const updateQuery = `
         UPDATE claim_routing_history
         SET
@@ -261,12 +270,19 @@ class PharmacyRoutingService {
           acceptance_reason = $2,
           claim_response_at = CURRENT_TIMESTAMP,
           response_time_seconds = EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - claim_sent_at))::INT
-        WHERE id = $3
+        WHERE id = $3 ${ownClaimOnly}
         RETURNING *
       `;
 
-      const result = await query(updateQuery, [accepted, reason, routingId]);
+      const result = await query(updateQuery, params);
       const routing = result.rows[0];
+      // Unknown, someone else's, or already answered: the controller answers 404.
+      if (!routing) return null;
+
+      // Tell the patient. Fire-and-forget: a failed push must not fail the response.
+      this.notifyPatientOfClaimResponse(routing).catch((error) =>
+        console.error('Notification error (non-blocking):', error.message)
+      );
 
       // If accepted, update compliance metrics
       if (accepted) {
@@ -282,6 +298,48 @@ class PharmacyRoutingService {
       console.error('❌ Error recording claim response:', error);
       throw error;
     }
+  }
+
+  /**
+   * Push the pharmacy's answer to the patient whose prescription it is.
+   */
+  static async notifyPatientOfClaimResponse(routing) {
+    const found = await query(
+      `SELECT p.patient_id, p.prescription_number, ph.pharmacy_name
+       FROM prescriptions p
+       LEFT JOIN pharmacies ph ON ph.id = $2
+       WHERE p.id = $1`,
+      [routing.prescription_id, routing.routed_to_pharmacy_id]
+    );
+    const row = found.rows[0];
+    if (!row || !row.patient_id) return null;
+
+    const pharmacy = row.pharmacy_name || 'The pharmacy';
+    const rx = row.prescription_number ? `prescription ${row.prescription_number}` : 'your prescription';
+    const message = routing.accepted
+      ? {
+        title: 'Pharmacy accepted your prescription',
+        body: `${pharmacy} accepted ${rx} and will prepare your medication.`,
+      }
+      : {
+        title: 'Pharmacy declined your prescription',
+        body: `${pharmacy} couldn't take ${rx}`
+          + `${routing.acceptance_reason ? `: ${routing.acceptance_reason}` : '.'}`
+          + `${routing.acceptance_reason && !/[.!?]$/.test(routing.acceptance_reason) ? '.' : ''}`
+          + ' You can send it to another pharmacy.',
+      };
+
+    return notificationService.sendToPatient({
+      patientId: row.patient_id,
+      type: 'prescription',
+      ...message,
+      data: {
+        action: 'view_prescription',
+        prescriptionId: routing.prescription_id,
+        routingId: routing.id,
+        accepted: Boolean(routing.accepted),
+      },
+    });
   }
 
   /**
@@ -386,11 +444,10 @@ class PharmacyRoutingService {
    * Get next tier fallback candidates
    */
   static async getNextTierCandidates(currentTier, patientLocation) {
-    const tierOrder = {
-      premium: ['standard', 'basic'],
-      standard: ['basic'],
-      basic: []
-    };
+    // Every tier below the current one, best first.
+    const tierOrder = Object.fromEntries(
+      TIERS.map((t) => [t, TIERS.filter((u) => TIER_RANK[u] < TIER_RANK[t]).reverse()])
+    );
 
     const nextTiers = tierOrder[currentTier] || [];
     if (nextTiers.length === 0) {
@@ -404,7 +461,8 @@ class PharmacyRoutingService {
         p.latitude,
         p.longitude,
         pg.tier,
-        pa.commission_rate
+        pa.commission_rate,
+        ${tierOrderSql('pg.tier')} AS tier_rank
       FROM pharmacies p
       LEFT JOIN pharmacy_group_members ppm ON p.id = ppm.pharmacy_id AND ppm.left_at IS NULL
       LEFT JOIN pharmacy_groups pg ON ppm.group_id = pg.id
@@ -415,7 +473,7 @@ class PharmacyRoutingService {
       WHERE p.status = 'active'
       AND pg.tier = ANY($1)
       AND pa.status = 'active'
-      ORDER BY pg.tier ASC
+      ORDER BY tier_rank
     `;
 
     const result = await query(candidatesQuery, [nextTiers]);

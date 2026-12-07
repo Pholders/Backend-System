@@ -6,6 +6,7 @@ const Session = require('../models/Session');
 const AuditLog = require('../models/AuditLog');
 const AccountDeletionToken = require('../models/AccountDeletionToken');
 const emailService = require('../services/emailService');
+const adminNotifications = require('../services/adminNotifications');
 
 const FAQ_PATH = path.join(__dirname, '..', 'content', 'support', 'faq.json');
 
@@ -79,6 +80,8 @@ async function submitTicket(req, res) {
       message: String(message).trim(),
       priority
     });
+
+    adminNotifications.supportTicket(ticket, email);
 
     // Email the ticket to support
     try {
@@ -205,7 +208,7 @@ async function confirmAccountDeletion(req, res) {
     const email = record.email;
 
     // Revoke sessions first so any concurrent requests fail fast
-    try { await Session.invalidateUserSessions(userId, 'Account deleted'); } catch (_) {}
+    try { await Session.invalidateUserSessions(userId, 'patient', 'Account deleted'); } catch (_) {}
 
     // Hard delete — FK cascades drop sessions, action tokens, connections, claims, etc.
     await query('DELETE FROM patients WHERE id = $1', [userId]);

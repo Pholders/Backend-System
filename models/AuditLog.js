@@ -117,16 +117,23 @@ class AuditLog {
   /**
    * Get user's recent activity
    */
-  static async getUserActivity(userId, limit = 50) {
+  /**
+   * Ids repeat across patients, doctors, pharmacies and admins, so this is
+   * scoped by type: doctor 17 used to be shown patient 17's sign-ins too.
+   */
+  static async getUserActivity(userId, userType, limit = 50) {
+    if (!['patient', 'doctor', 'pharmacy', 'admin'].includes(userType)) {
+      throw new Error(`getUserActivity needs the user type; got ${userType}`);
+    }
     const selectQuery = `
       SELECT id, event_type, status, ip_address, created_at, error_message
       FROM audit_logs 
-      WHERE user_id = $1
+      WHERE user_id = $1 AND user_type = $2
       ORDER BY created_at DESC
-      LIMIT $2
+      LIMIT $3
     `;
 
-    const result = await query(selectQuery, [userId, limit]);
+    const result = await query(selectQuery, [userId, userType, limit]);
     return result.rows;
   }
 
@@ -145,6 +152,24 @@ class AuditLog {
 
     const result = await query(selectQuery, [email]);
     return parseInt(result.rows[0].attempt_count) || 0;
+  }
+
+  /**
+   * Count one kind of failed event for an email within the last few minutes.
+   * Used to cap wrong password-reset codes without touching the login
+   * lockout, which counts 'login_failed' and 'otp_failed' only.
+   */
+  static async countRecentEvents(email, eventType, minutes = 15) {
+    const selectQuery = `
+      SELECT COUNT(*) AS event_count
+      FROM audit_logs
+      WHERE email = $1
+        AND event_type = $2
+        AND status = 'failed'
+        AND created_at > NOW() - ($3::int * INTERVAL '1 minute')
+    `;
+    const result = await query(selectQuery, [email, eventType, minutes]);
+    return parseInt(result.rows[0].event_count, 10) || 0;
   }
 
   /**

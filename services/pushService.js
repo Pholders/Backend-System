@@ -68,10 +68,12 @@ function init() {
 /**
  * Send a push to a single device token.
  * @param {string} token       FCM device token
- * @param {object} payload     { title, body, data? }
+ * @param {object} payload     { title, body, data?, webpush? }
+ *   webpush: FCM's web-only options (such as the notification's icon),
+ *   ignored by phones.
  * @returns {Promise<{ ok: boolean, messageId?: string, error?: string, invalidToken?: boolean }>}
  */
-async function sendToToken(token, { title, body, data } = {}) {
+async function sendToToken(token, { title, body, data, webpush } = {}) {
   if (!token) return { ok: false, error: 'no token' };
 
   const sdk = init();
@@ -85,6 +87,7 @@ async function sendToToken(token, { title, body, data } = {}) {
     data: data ? Object.fromEntries(
       Object.entries(data).map(([k, v]) => [k, v == null ? '' : String(v)])
     ) : undefined,
+    webpush: webpush || undefined,
   };
 
   try {

@@ -1,5 +1,20 @@
 const { query } = require('../config/db');
 
+// What the admin app sees of a pharmacy: every column except password_hash.
+const ADMIN_COLUMNS = `
+  id, pharmacy_name, first_name, last_name, email, phone, license_number,
+  address, city, province, zip_code, latitude, longitude,
+  operating_hours, services, is_24_hours, delivery_available, delivery_radius,
+  website, description, profile_image, status, email_verified,
+  (SELECT g.tier FROM pharmacy_group_members m
+     JOIN pharmacy_groups g ON g.id = m.group_id
+    WHERE m.pharmacy_id = pharmacies.id AND m.left_at IS NULL
+    ORDER BY m.is_primary DESC, m.joined_at DESC
+    LIMIT 1) AS tier,
+  email_verified_at AT TIME ZONE 'UTC' AS email_verified_at,
+  created_at AT TIME ZONE 'UTC' AS created_at,
+  updated_at AT TIME ZONE 'UTC' AS updated_at`;
+
 /**
  * Pharmacy Model
  * Handles all database operations for pharmacies
@@ -121,37 +136,42 @@ class Pharmacy {
   }
 
   /**
-   * Update pharmacy
+   * One page of the admin pharmacy directory.
+   *
+   * Columns are named rather than SELECT * so the password hash — and any
+   * column added to the table later — only reaches the admin app if someone
+   * lists it here on purpose. Timestamps are converted from the UTC
+   * wall-clock values the table stores into real instants, so they
+   * serialise correctly whatever time zone Node runs in.
    */
-  static async update(id, pharmacyData) {
-    const fields = [];
-    const values = [];
-    let paramCount = 1;
+  static async listForAdmin({ limit = 100, offset = 0, status } = {}) {
+    // Filter and count in SQL, so `total` is the whole filtered set and a
+    // status filter finds matches beyond the first page.
+    const params = [];
+    let where = '';
+    if (status) {
+      params.push(status);
+      where = `WHERE status = $${params.length}`;
+    }
 
-    Object.keys(pharmacyData).forEach((key) => {
-      if (pharmacyData[key] !== undefined) {
-        if (key === 'operating_hours') {
-          fields.push(`${key} = $${paramCount}`);
-          values.push(JSON.stringify(pharmacyData[key]));
-        } else {
-          fields.push(`${key} = $${paramCount}`);
-          values.push(pharmacyData[key]);
-        }
-        paramCount++;
-      }
-    });
+    const countResult = await query(`SELECT COUNT(*)::int AS total FROM pharmacies ${where}`, params);
 
-    fields.push(`updated_at = CURRENT_TIMESTAMP`);
-    values.push(id);
+    params.push(limit, offset);
+    const result = await query(
+      `SELECT ${ADMIN_COLUMNS} FROM pharmacies
+        ${where}
+        ORDER BY pharmacies.created_at DESC, id DESC
+        LIMIT $${params.length - 1} OFFSET $${params.length}`,
+      params
+    );
+    return { total: countResult.rows[0].total, pharmacies: result.rows };
+  }
 
-    const updateQuery = `
-      UPDATE pharmacies 
-      SET ${fields.join(', ')}
-      WHERE id = $${paramCount}
-      RETURNING *
-    `;
-
-    const result = await query(updateQuery, values);
+  /**
+   * One pharmacy for the admin "View" panel — the same columns as the list.
+   */
+  static async findByIdForAdmin(id) {
+    const result = await query(`SELECT ${ADMIN_COLUMNS} FROM pharmacies WHERE id = $1`, [id]);
     return result.rows[0];
   }
 
@@ -264,10 +284,13 @@ class Pharmacy {
    * Update pharmacy fields
    */
   static async update(id, updates) {
+    // Every column any caller may set. Which of these a pharmacy may set
+    // about itself is narrower, and decided in the controller.
     const allowedFields = [
-      'pharmacy_name', 'phone', 'city', 'province', 'address', 'zip_code',
-      'latitude', 'longitude', 'website', 'description', 'status',
-      'is_24_hours', 'delivery_available', 'delivery_radius', 'profile_image'
+      'pharmacy_name', 'first_name', 'last_name', 'phone', 'city', 'province',
+      'address', 'zip_code', 'latitude', 'longitude', 'website', 'description',
+      'status', 'is_24_hours', 'delivery_available', 'delivery_radius',
+      'profile_image', 'operating_hours', 'services'
     ];
 
     // Build SET clause dynamically
@@ -280,9 +303,13 @@ class Pharmacy {
       throw new Error('No valid fields provided for update');
     }
 
-    const values = Object.values(updates).filter((_, idx) => 
-      allowedFields.includes(Object.keys(updates)[idx])
-    );
+    // operating_hours is JSONB: sent as JSON text, or pg would try to read
+    // the object as something else.
+    const values = Object.keys(updates)
+      .filter(key => allowedFields.includes(key))
+      .map(key => (key === 'operating_hours' && updates[key] !== null
+        ? JSON.stringify(updates[key])
+        : updates[key]));
     values.push(id);
 
     const updateQuery = `

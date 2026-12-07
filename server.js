@@ -24,6 +24,7 @@ const {
 
 // Import routes
 const userRoutes = require('./routes/userRoutes');
+const adminRoutes = require('./routes/adminRoutes');
 const bookingRoutes = require('./routes/bookingRoutes');
 const prescriptionRoutes = require('./routes/prescriptionRoutes');
 const medicationRoutes = require('./routes/medicationRoutes');
@@ -46,6 +47,9 @@ const swaggerSpecs = require('./config/swagger');
 
 // Import scheduled notification triggers
 const notificationTriggers = require('./jobs/notificationTriggers');
+const adminOverdueOrders = require('./jobs/adminOverdueOrders');
+const medicationReminders = require('./jobs/medicationReminders');
+const refillReminders = require('./jobs/refillReminders');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -81,29 +85,39 @@ app.get('/checklist', (req, res) => {
 app.use('/api/checklist', checklistRoutes);
 
 // CORS configuration
-const allowedOrigins = [
-  process.env.FRONTEND_URL
-].filter(Boolean);
+// FRONTEND_URL and CORS_ORIGINS may each hold a comma-separated list, so the
+// main app and the admin panel (often on separate domains) can both be let in.
+// Trailing slashes are dropped because a browser's Origin header never has one.
+const normalizeOrigin = (o) => o.trim().replace(/\/+$/, '');
+const allowedOrigins = [process.env.FRONTEND_URL, process.env.CORS_ORIGINS]
+  .filter(Boolean)
+  .flatMap((v) => v.split(','))
+  .map(normalizeOrigin)
+  .filter(Boolean);
+
+// Shared by the REST API and Socket.IO so both let in the same sites.
+const checkOrigin = (origin, callback) => {
+  if (!origin) {
+    return callback(null, true);
+  }
+
+  const isLocalhost =
+    origin.startsWith('http://localhost:') ||
+    origin.startsWith('http://127.0.0.1:');
+
+  const isProductionOrigin =
+    allowedOrigins.includes(origin);
+
+  if (isLocalhost || isProductionOrigin) {
+    return callback(null, true);
+  }
+
+  console.warn(`CORS blocked: ${origin} (allowed: ${allowedOrigins.join(', ') || 'none'})`);
+  return callback(new Error(`CORS blocked: ${origin}`));
+};
 
 app.use(cors({
-  origin: (origin, callback) => {
-    if (!origin) {
-      return callback(null, true);
-    }
-
-    const isLocalhost =
-      origin.startsWith('http://localhost:') ||
-      origin.startsWith('http://127.0.0.1:');
-
-    const isProductionOrigin =
-      allowedOrigins.includes(origin);
-
-    if (isLocalhost || isProductionOrigin) {
-      return callback(null, true);
-    }
-
-    return callback(new Error(`CORS blocked: ${origin}`));
-  },
+  origin: checkOrigin,
 
   credentials: true,
 
@@ -161,6 +175,9 @@ app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerSpecs));
 // API ROUTES
 // ============================================================================
 
+// Admin records (orders, payments, support, reviews, alerts...). Paths it
+// doesn't match fall through to the admin routes in userRoutes.
+app.use('/api/users/admin', adminRoutes);
 app.use('/api/users', userRoutes);
 app.use('/api/auth', userRoutes);
 app.use('/api', bookingRoutes);
@@ -245,12 +262,31 @@ app.use(errorHandler);
 // Start server
 async function startServer() {
   try {
-    // Initialize database tables
+    // Create raw HTTP server so Socket.IO can attach.
+    const httpServer = http.createServer(app);
+
+    // Initialize Socket.IO BEFORE listen so it's ready when clients connect.
+    realtimeService.init(httpServer, {
+      corsOrigin: checkOrigin,
+    });
+
+    // Bind the port FIRST. Render's port scan gives up if nothing is
+    // listening in time, and the migrations below can take a while (or wait
+    // on a table lock still held by the previous instance during a deploy).
+    // Listening first keeps the deploy alive while they run; the tables
+    // already exist in production, so early requests are served as normal.
+    await new Promise((resolve, reject) => {
+      httpServer.once('error', reject);
+      httpServer.listen(PORT, resolve);
+    });
+    console.log(`🔌 Listening on port ${PORT}, running startup tasks...`);
+
+    console.log('🔄 Startup: database initialization...');
     await initializeDatabase();
 
-    // Initialize Redis cache
+    console.log('🔄 Startup: Redis cache...');
     await cache.initialize();
-    
+
     // Start appointment cleanup service (auto-cancel expired pending payments)
     // Runs every 15 minutes, cancels payments pending for more than 30 minutes
     AppointmentCleanupService.start(15, 30);
@@ -262,35 +298,35 @@ async function startServer() {
     // Initialize compliance tracking service
     // Monitors pharmacy performance and auto-suspends non-compliant agreements
     await ComplianceTrackingService.initialize();
-    
-    // Create raw HTTP server so Socket.IO can attach.
-    const httpServer = http.createServer(app);
 
-    // Initialize Socket.IO BEFORE listen so it's ready when clients connect.
-    realtimeService.init(httpServer, {
-      corsOrigin: process.env.FRONTEND_URL || 'http://localhost:3000',
-    });
+    console.log(`🚀 Server is running on port ${PORT}`);
+    console.log(`🌐 CORS allows localhost plus: ${allowedOrigins.join(', ') || 'none'}`);
+    console.log(`📍 Health check: http://localhost:${PORT}/api/health`);
+    console.log(`📍 Cache stats: http://localhost:${PORT}/api/cache-stats`);
+    console.log(`📍 Database test: http://localhost:${PORT}/api/test-db`);
+    console.log(`📍 User signup: http://localhost:${PORT}/api/users/signup`);
+    console.log(`📍 User login: http://localhost:${PORT}/api/users/login`);
+    console.log(`📖 API Docs: http://localhost:${PORT}/api-docs`);
+    console.log(`📍 Notifications: http://localhost:${PORT}/api/notifications`);
+    console.log(`📍 Orders: http://localhost:${PORT}/api/orders`);
+    console.log(`📍 Inventory: http://localhost:${PORT}/api/inventory`);
+    console.log(`📍 Socket.IO: ws://localhost:${PORT}/socket.io/`);
 
-    httpServer.listen(PORT, () => {
-      console.log(`🚀 Server is running on port ${PORT}`);
-      console.log(`📍 Health check: http://localhost:${PORT}/api/health`);
-      console.log(`📍 Cache stats: http://localhost:${PORT}/api/cache-stats`);
-      console.log(`📍 Database test: http://localhost:${PORT}/api/test-db`);
-      console.log(`📍 User signup: http://localhost:${PORT}/api/users/signup`);
-      console.log(`📍 User login: http://localhost:${PORT}/api/users/login`);
-      console.log(`📖 API Docs: http://localhost:${PORT}/api-docs`);
-      console.log(`📍 Notifications: http://localhost:${PORT}/api/notifications`);
-      console.log(`📍 Orders: http://localhost:${PORT}/api/orders`);
-      console.log(`📍 Inventory: http://localhost:${PORT}/api/inventory`);
-      console.log(`📍 Socket.IO: ws://localhost:${PORT}/socket.io/`);
+    // Day-before appointment reminders (every 15 minutes, sent from 08:00).
+    try {
+      notificationTriggers.start();
+    } catch (err) {
+      console.error('Failed to start notification triggers:', err.message);
+    }
 
-      // Start scheduled notification triggers (medication + appointment).
-      try {
-        notificationTriggers.start();
-      } catch (err) {
-        console.error('Failed to start notification triggers:', err.message);
-      }
-    });
+    // Tell the admins about orders that have gone overdue (every 15 minutes).
+    adminOverdueOrders.start();
+
+    // Medication dose reminders, missed doses and adherence (every 5 minutes).
+    medicationReminders.start();
+
+    // Refill reminders the day before next_refill_date (every 30 minutes, from 09:00).
+    refillReminders.start();
   } catch (error) {
     console.error('❌ Failed to start server:', error);
     process.exit(1);
@@ -305,6 +341,10 @@ process.on('SIGTERM', () => {
   
   // Stop reminder scheduler
   ReminderSchedulerService.stop();
+  adminOverdueOrders.stop();
+  medicationReminders.stop();
+  refillReminders.stop();
+  notificationTriggers.stop();
   
   pool.end(() => {
     console.log('Database pool closed');

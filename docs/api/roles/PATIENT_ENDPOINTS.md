@@ -195,12 +195,45 @@ Google OAuth callback. Handled automatically — browser is redirected with toke
 
 ---
 
+### POST `/users/auth/firebase`
+Google sign-in **and** sign-up from the mobile app. The app signs in to Firebase with Google and sends Firebase's ID token. The backend verifies it (needs `FIREBASE_PROJECT_ID`), then signs in the patient with that Google account, links it to an existing account with the same email (case-insensitive), or creates a new patient. Same Google account ID as the web flow above, so both find the same patient. The Firebase user ID is saved as `patients.firebase_uid` (unique) on every sign-up, link and sign-in, so patients can be matched to Firebase Authentication's user list.
+
+**Request Body**
+```json
+{ "id_token": "<Firebase ID token>" }
+```
+
+**Response `200`**: same as `/users/login`, plus `profile_complete`:
+```json
+{
+  "success": true,
+  "message": "Login successful",
+  "data": {
+    "user": { "id": 1, "first_name": "Jane", "last_name": "Doe", "email": "jane@gmail.com", "phone": null },
+    "tokens": { "accessToken": "...", "refreshToken": "...", "expiresIn": 86400 },
+    "session": { "id": 10, "expiresAt": "..." },
+    "profile_complete": false
+  }
+}
+```
+`profile_complete` is `false` until first name, last name, phone, ID/passport number and nationality are all saved with `/users/auth/complete-profile`; `missing_fields` lists the ones still missing.
+
+While the profile is incomplete the login is **limited**: the access token carries `profile_incomplete: true`, there is no refresh token, and every authenticated route (including medications and live updates) answers `403 PROFILE_INCOMPLETE` except `/users/auth/complete-profile` and `/users/logout`.
+
+**Errors** (`error.code`): `400 VALIDATION_ERROR` (no `id_token`), `401 INVALID_FIREBASE_TOKEN` (invalid/expired token, not a Google sign-in, or unverified email), `403 ACCOUNT_DISABLED`, `409 ACCOUNT_LINKED_ELSEWHERE`, `423 ACCOUNT_FROZEN`, `503 FIREBASE_NOT_CONFIGURED`.
+
+Needs the migration `npm run migrate:firebase-auth` once.
+
+---
+
 ### POST `/users/auth/complete-profile`
-Complete profile after OAuth signup (first-time Google login).
+Complete profile after OAuth signup (first-time Google login). Same checks as signup: all of first name, last name, phone, ID/passport and nationality are required (`first_name`/`last_name` may be left out only if the account already has them), a South African ID must be 13 digits, and the phone must have at least 7 digits. Called with the limited token from `/users/auth/firebase`, it ends that session and returns a full login (`user`, `tokens` with a refresh token, `session`, `profile_complete: true`).
 
 **Request Body**
 ```json
 {
+  "first_name": "Jane",
+  "last_name": "Doe",
   "phone": "0821234567",
   "id_passport_number": "9001015009087",
   "nationality": "South African"
@@ -1973,109 +2006,7 @@ Get full day availability for a doctor on a date.
 
 ### Appointment Reminders
 
----
-
-### POST `/users/appointments/:appointmentId/reminders`
-Set a reminder for an appointment.
-
-**Request Body**
-```json
-{ "remind_at": "2026-08-09T20:00:00.000Z", "channel": "push" }
-```
-
-**Response `201`**
-```json
-{ "success": true, "message": "Reminder set.", "data": { "reminderId": 12 } }
-```
-
----
-
-### GET `/users/appointments/:appointmentId/reminders`
-Get the reminder for an appointment.
-
-**Response `200`**
-```json
-{ "success": true, "data": { "reminderId": 12, "remind_at": "2026-08-09T20:00:00.000Z", "channel": "push", "enabled": true } }
-```
-
----
-
-### PUT `/users/appointments/:appointmentId/reminders`
-Update the reminder.
-
-**Request Body**
-```json
-{ "remind_at": "2026-08-09T18:00:00.000Z" }
-```
-
-**Response `200`**
-```json
-{ "success": true, "message": "Reminder updated." }
-```
-
----
-
-### PATCH `/users/appointments/:appointmentId/reminders/toggle`
-Toggle a reminder on or off.
-
-**Response `200`**
-```json
-{ "success": true, "data": { "enabled": false } }
-```
-
----
-
-### DELETE `/users/appointments/:appointmentId/reminders`
-Delete the reminder.
-
-**Response `200`**
-```json
-{ "success": true, "message": "Reminder deleted." }
-```
-
----
-
-### GET `/users/reminders`
-List all reminders across all appointments.
-
-**Response `200`**
-```json
-{
-  "success": true,
-  "data": {
-    "reminders": [
-      { "reminderId": 12, "appointmentId": 101, "remind_at": "2026-08-09T20:00:00.000Z", "enabled": true }
-    ]
-  }
-}
-```
-
----
-
-### GET `/users/reminders/upcoming`
-List reminders due within the next 24 hours.
-
-**Response `200`**
-```json
-{ "success": true, "data": { "reminders": [] } }
-```
-
----
-
-### GET `/users/appointments/:appointmentId/notification-history`
-View notification delivery history for an appointment.
-
-**Response `200`**
-```json
-{
-  "success": true,
-  "data": {
-    "notifications": [
-      { "id": 5, "type": "appointment", "channel": "push", "sentAt": "2026-08-09T20:00:00.000Z", "status": "delivered" }
-    ]
-  }
-}
-```
+The appointment reminder endpoints (`/users/appointments/:appointmentId/reminders`, `/users/reminders`, `/users/reminders/upcoming`, `/users/appointments/:appointmentId/notification-history`) are documented, with their real request and response shapes, in [PATIENT_REMINDERS_FRONTEND.md](./PATIENT_REMINDERS_FRONTEND.md#3-appointment-reminders). The same page covers medication dose reminders and adherence.
 
 ---
 
@@ -2231,9 +2162,27 @@ Delete a review.
 ---
 
 ### GET `/prescriptions`
-List all of the patient's prescriptions.
+List the patient's prescriptions, newest first. Use `view=current` for the main list and `view=history` for the history tab.
 
-**Query Params:** `limit` (default 50), `offset` (default 0), `filter` (`all` | `signed` | `pending`)
+**Query Params**
+
+| Param | Default | Notes |
+|---|---|---|
+| `view` | `all` | `current`: still to be collected (`pending_signature`, `active`, `in_progress`). `history`: `dispensed` or `expired`. `all`: both. Anything else gets `400` |
+| `filter` | `all` | `signed` or `pending`, by signature status, applied after `view` |
+| `limit` / `offset` | `50` / `0` | |
+
+**`prescriptionStatus`**
+
+| Value | Meaning | QR code |
+|---|---|---|
+| `pending_signature` | The doctor hasn't signed it yet | No |
+| `active` | Signed; the patient can take it to a pharmacy | Yes |
+| `in_progress` | Claimed at a pharmacy, or an order for it is open | Yes |
+| `dispensed` | The pharmacy dispensed it, or the order was picked up. **History** | No, turned off |
+| `expired` | The 30-day claim window passed without it being claimed. **History** | No |
+
+`status` is still the **signature** status (`pending` / `signed`), as before. Show `prescriptionStatus` to the patient. `qrActive` says whether to offer the QR code.
 
 **Response `200`**
 ```json
@@ -2241,7 +2190,11 @@ List all of the patient's prescriptions.
   "success": true,
   "message": "Prescriptions retrieved successfully",
   "data": {
-    "total": 2,
+    "total": 1,
+    "counts": {
+      "pending_signature": 0, "active": 1, "in_progress": 1, "dispensed": 4, "expired": 0,
+      "current": 2, "history": 4
+    },
     "prescriptions": [
       {
         "id": 33,
@@ -2249,6 +2202,14 @@ List all of the patient's prescriptions.
         "doctor": "Dr. John Smith",
         "diagnosis": "Hypertension",
         "status": "signed",
+        "prescriptionStatus": "dispensed",
+        "isHistory": true,
+        "qrActive": false,
+        "claimedAt": "2026-07-22T09:00:00.000Z",
+        "claimedAtPharmacy": "HealthPlus Pharmacy",
+        "claimExpiresAt": "2026-08-19T08:00:00.000Z",
+        "dispensedAt": "2026-07-22T10:00:00.000Z",
+        "dispensedBy": "HealthPlus Pharmacy",
         "createdAt": "2026-07-20T08:00:00.000Z",
         "isRevoked": false
       }
@@ -2256,6 +2217,10 @@ List all of the patient's prescriptions.
   }
 }
 ```
+
+`total` is the number in this page. `counts` covers all of the patient's prescriptions, whatever the `view`, so it can label both tabs. `dispensedAt` and `dispensedBy` are `null` until the prescription is dispensed.
+
+**When a prescription becomes `dispensed`:** when the pharmacy dispenses it, or when the pharmacy marks the order `picked_up`. At that moment every QR code for it stops working, and the patient's medications from it become active (see [PATIENT_REMINDERS_FRONTEND.md](./PATIENT_REMINDERS_FRONTEND.md)). Refresh the list when an `order:updated` event arrives with `toStatus: "picked_up"`.
 
 ---
 
@@ -2307,6 +2272,11 @@ View full prescription details including medicines and digital signature.
         "timestamp": "2026-07-20T09:00:00.000Z",
         "certificate": { "hash": "sha256:abc...", "method": "RSA-SHA256" }
       },
+      "prescriptionStatus": "dispensed",
+      "isHistory": true,
+      "qrActive": false,
+      "claim": { "claimedAt": "2026-07-22T09:00:00.000Z", "pharmacy": "HealthPlus Pharmacy", "expiresAt": "2026-08-19T08:00:00.000Z" },
+      "dispensing": { "dispensedAt": "2026-07-22T10:00:00.000Z", "pharmacy": "HealthPlus Pharmacy" },
       "createdAt": "2026-07-20T08:00:00.000Z",
       "updatedAt": "2026-07-20T09:00:00.000Z"
     }
@@ -2355,7 +2325,19 @@ Get printable prescription data.
 ---
 
 ### GET `/prescriptions/:prescriptionId/qrcode`
-Generate a QR code for the prescription.
+Generate a QR code for the prescription. Only while `qrActive` is `true`.
+
+A dispensed prescription has no QR code:
+
+**Response `409`**
+```json
+{
+  "success": false,
+  "code": "PRESCRIPTION_DISPENSED",
+  "message": "This prescription has already been dispensed, so it has no QR code.",
+  "data": { "dispensedAt": "2026-07-22T10:00:00.000Z", "pharmacy": "HealthPlus Pharmacy" }
+}
+```
 
 **Response `200`**
 ```json
@@ -2450,7 +2432,7 @@ Share the prescription via email.
 ---
 
 ### POST `/prescriptions/:prescriptionId/claim`
-Claim a prescription at a pharmacy.
+Claim a prescription at a pharmacy. A dispensed prescription gets `409` with `"code": "PRESCRIPTION_DISPENSED"` (so does `POST /orders` for one).
 
 **Request Body**
 ```json
@@ -2508,7 +2490,7 @@ View the routing history for a prescription.
 ---
 
 ### GET `/prescriptions/qr/:qrToken`
-Access a prescription via a QR token (public). Returns prescription summary for pharmacy verification.
+Access a prescription via a QR token (public). Returns prescription summary for pharmacy verification. Once the prescription is dispensed, every code for it gets `403` with `"message": "This prescription has already been dispensed"`.
 
 ---
 
@@ -2517,8 +2499,17 @@ Check whether a QR token is still valid (public).
 
 **Response `200`**
 ```json
-{ "success": true, "data": { "valid": true, "used": false, "expiresAt": "2026-08-04T23:59:59.000Z" } }
+{
+  "success": true,
+  "data": {
+    "exists": true, "prescriptionId": 33, "used": false, "usedAt": null,
+    "expires": "2026-10-18T09:00:00.000Z", "isActive": false, "isExpired": false,
+    "isDispensed": true, "dispensedAt": "2026-07-22T10:00:00.000Z", "status": "DISPENSED"
+  }
+}
 ```
+
+`status` is one of `VALID`, `USED`, `EXPIRED`, `INACTIVE` or `DISPENSED`. Only `VALID` can be scanned.
 
 ---
 

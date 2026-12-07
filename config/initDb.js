@@ -6,22 +6,35 @@ const AccountDeletionToken = require('../models/AccountDeletionToken');
 const ActionToken = require('../models/ActionToken');
 const Notification = require('../models/Notification');
 const DoctorNotification = require('../models/DoctorNotification');
+const DoctorPushToken = require('../models/DoctorPushToken');
+const Admin = require('../models/Admin');
+const AdminNotification = require('../models/AdminNotification');
 const NotificationPreferences = require('../models/NotificationPreferences');
 const DeviceToken = require('../models/DeviceToken');
 const { runMigration: addProfileSecurityColumns } = require('./addProfileSecurityColumns');
 const { runMigration: createLinkedServicesTables } = require('./createLinkedServicesTables');
 const { runMigration: createMedicalAidTables } = require('./createMedicalAidTables');
 const { runMigration: addDoctorMedicalAids } = require('./addDoctorMedicalAids');
+const { runMigration: addDoctorTwoFactor } = require('./addDoctorTwoFactor');
 const { runMigration: createInAppNotifications } = require('./createInAppNotifications');
 // Exports the function directly, unlike the { runMigration } modules above.
 const addQRCodeOneTimeUse = require('./addQRCodeOneTimeUse');
 const { runMigration: createSupportTicketsTable } = require('./createSupportTicketsTable');
+const { runMigration: addAdminModeration } = require('./addAdminModeration');
+const { runMigration: assignBasicTier } = require('./assignBasicTier');
+const { runMigration: syncAppointmentPaymentStatus } = require('./syncAppointmentPaymentStatus');
 const { runMigration: createChecklistTables } = require('./createChecklistTables');
 const { runMigration: createStoredFilesTable } = require('./createStoredFilesTable');
 const { runMigration: createPatientMedicationTables } = require('./createPatientMedicationTables');
+const { runMigration: createMedicationDosesTable } = require('./createMedicationDosesTable');
+const { runMigration: addAppointmentDayBeforeReminder } = require('./addAppointmentDayBeforeReminder');
+const { runMigration: addMedicationRefillReminder } = require('./addMedicationRefillReminder');
+const addFirebaseAuthSupport = require('./addFirebaseAuthSupport');
+const { runMigration: fixAppointmentReminderHistory } = require('./fixAppointmentReminderHistory');
 const { runMigration: createMedicalHistoryTables } = require('./createMedicalHistoryTables');
 const { runMigration: fixStoredImageUrls } = require('./fixStoredImageUrls');
 const { runMigration: createOrdersTables } = require('./createOrdersTables');
+const { runMigration: createInventoryTable } = require('./createInventoryTable');
 const Appointment = require('../models/Appointment');
 const AppointmentReminder = require('../models/AppointmentReminder');
 const AppointmentNote = require('../models/AppointmentNote');
@@ -89,6 +102,7 @@ const initializeDatabase = async () => {
     // Which medical aids a doctor accepts, so patients can filter on cover.
     // Runs after the doctors table exists.
     await addDoctorMedicalAids();
+    await addDoctorTwoFactor();
 
     // Support tickets
     await createSupportTicketsTable();
@@ -101,11 +115,13 @@ const initializeDatabase = async () => {
     // Notifications stack
     await Notification.createTable();
     await DoctorNotification.createTable();
+    await DoctorPushToken.createTable();
     await NotificationPreferences.createTable();
     await DeviceToken.createTable();
     await DeviceToken.addDeviceTokenColumns();
     // Create Appointments table
     await Appointment.createTable();
+    await addAppointmentDayBeforeReminder();
 
     // Create Doctor Reviews table
     await DoctorReview.createTable();
@@ -115,6 +131,10 @@ const initializeDatabase = async () => {
 
     // Add profile/security columns to patients
     await addProfileSecurityColumns();
+
+    // Google sign-in from the mobile app: patients without a password, phone
+    // or ID until they complete their profile. Safe to run every start.
+    await addFirebaseAuthSupport();
 
     // Add pending_payment status to appointments
     await addPendingPaymentStatus();
@@ -142,8 +162,20 @@ const initializeDatabase = async () => {
     // Dispensing a prescription creates active medications linked to its items
     await linkMedicationsToPrescriptions();
 
+    // Scheduled doses behind medication reminders and adherence
+    await createMedicationDosesTable();
+
+    // The refill date each medication was last reminded for (jobs/refillReminders.js)
+    await addMedicationRefillReminder();
+
     // Orders v1 (orders table, status history, link claims to orders, add 'order' notification type)
     await createOrdersTables();
+
+    // Inventory v1 (stock items and their adjustment log). The migration
+    // existed but was never registered here, so the live database never got
+    // the table and every /api/inventory call failed. After orders, which
+    // the adjustment log references.
+    await createInventoryTable();
 
     // Create appointment reminders tables
     await AppointmentReminder.createTable();
@@ -154,6 +186,7 @@ const initializeDatabase = async () => {
 
     // Run appointment reminders migration
     await addAppointmentReminders();
+    await fixAppointmentReminderHistory();
 
     // In-app reminders. Runs after patients and appointments exist, since it
     // references both.
@@ -175,6 +208,22 @@ const initializeDatabase = async () => {
 
     // Initialize default pharmacy groups and tiers
     await initializePharmacyGroups();
+
+    // Review hiding, support replies and the admin audit event types. Last,
+    // so doctor_reviews and support_tickets exist.
+    await addAdminModeration();
+
+    // Every doctor and pharmacy on the Basic tier for now. After the default
+    // pharmacy groups exist.
+    await assignBasicTier();
+
+    // The admins' shared notification feed. Its read/dismissed rows point at
+    // admins, which no earlier step creates, so make sure that exists first.
+    await Admin.createTable();
+    await AdminNotification.createTable();
+
+    // Appointments' copy of payment status/method follows the payments table.
+    await syncAppointmentPaymentStatus();
     
     console.log('✅ Database initialization completed successfully');
     return true;

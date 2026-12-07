@@ -8,6 +8,7 @@
  * Rooms:
  *   - patient:<id>   private to one patient
  *   - pharmacy:<id>  private to one pharmacy
+ *   - admins         every signed-in admin
  *
  * Auth handshake:
  *   Clients connect with `auth: { token }` (the same 7-day session token used
@@ -17,6 +18,7 @@
  * Events emitted:
  *   - patient room:   'order:placed', 'order:updated', 'order:cancelled'
  *   - pharmacy room:  'order:incoming', 'order:cancelled'
+ *   - admins room:    'admin:notification'
  *
  * If Socket.IO is not initialized (e.g. tests, init failure) all emit helpers
  * become silent no-ops — they never throw.
@@ -61,6 +63,8 @@ function init(httpServer, { corsOrigin } = {}) {
       const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
       const session = await Session.findByTokenHash(tokenHash);
       if (!session) return next(new Error('Session expired or revoked'));
+      // A limited Google login (profile not completed) gets no live updates.
+      if (decoded.profile_incomplete) return next(new Error('Profile incomplete'));
 
       socket.user = decoded;
       return next();
@@ -80,8 +84,11 @@ function init(httpServer, { corsOrigin } = {}) {
       socket.join(`patient:${id}`);
     } else if (role === 'pharmacy') {
       socket.join(`pharmacy:${id}`);
+    } else if (role === 'admin') {
+      // One room for every admin: their notification feed is shared.
+      socket.join('admins');
     } else {
-      // Other roles (admin, doctor) — connect but no room. They can be added later.
+      // Doctors connect but have no room yet.
     }
 
     socket.emit('connected', { role, id });
@@ -111,6 +118,11 @@ function emitToPharmacy(pharmacyId, event, payload) {
   io.to(`pharmacy:${pharmacyId}`).emit(event, payload);
 }
 
+function emitToAdmins(event, payload) {
+  if (!io) return;
+  io.to('admins').emit(event, payload);
+}
+
 /**
  * Convenience: order events. Always pushes to both patient and pharmacy rooms.
  */
@@ -126,5 +138,6 @@ module.exports = {
   getIO,
   emitToPatient,
   emitToPharmacy,
+  emitToAdmins,
   emitOrderEvent,
 };

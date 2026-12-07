@@ -1,7 +1,8 @@
 const path = require('path');
 const { randomUUID } = require('crypto');
-const { query } = require('../config/db');
+const { query, pool } = require('../config/db');
 const storage = require('../services/storage');
+const doses = require('../services/medicationDoseService');
 
 const ALLOWED_CONTENT_TYPES = new Set([
   'image/jpeg',
@@ -98,11 +99,53 @@ function validationFields(body) {
 }
 
 function medicationResponse(row) {
-  return {
-    ...row,
+  const { prescribed_frequency: _frequency, ...rest } = row;
+  const response = {
+    ...rest,
     schedule: Array.isArray(row.schedule) ? row.schedule : JSON.parse(row.schedule),
     attachments: row.attachments || []
   };
+  if (Object.prototype.hasOwnProperty.call(row, 'schedule_editable')) {
+    response.doses_per_day = doses.dosesPerDay(row);
+  }
+  return response;
+}
+
+/**
+ * A patient's medications as GET /api/medications returns them, or just one
+ * when medicationId is given. `db` defaults to the pool.
+ */
+async function fetchMedications(db = { query }, patientId, medicationId = null) {
+  const result = await db.query(
+    `SELECT m.*,
+      COALESCE(
+        json_agg(
+          json_build_object(
+            'id', ma.id,
+            'type', ma.type,
+            'file_name', ma.file_name,
+            'content_type', ma.content_type,
+            'url', '/api/medications/' || m.id || '/attachments/' || ma.id,
+            'created_at', ma.created_at
+          )
+          ORDER BY ma.created_at
+        ) FILTER (WHERE ma.id IS NOT NULL),
+        '[]'::json
+      ) AS attachments,
+      (SELECT COUNT(*)::int FROM medication_doses d
+        WHERE d.medication_id = m.id AND d.status <> 'pending') AS adherence_doses_counted,
+      ${doses.SCHEDULE_EDITABLE_SQL('m', '$3', '$4')} AS schedule_editable,
+      pi.frequency AS prescribed_frequency
+    FROM medications m
+    LEFT JOIN medication_attachments ma ON ma.medication_id = m.id
+    LEFT JOIN prescription_items pi ON pi.id = m.prescription_item_id
+    WHERE m.patient_id = $1
+      AND ($2::varchar IS NULL OR m.id = $2)
+    GROUP BY m.id, pi.frequency
+    ORDER BY m.start_date DESC, m.created_at DESC`,
+    [patientId, medicationId, doses.ZONE, doses.TRACKED_STATUSES]
+  );
+  return result.rows.map(medicationResponse);
 }
 
 class MedicationController {
@@ -113,6 +156,8 @@ class MedicationController {
     const body = req.body;
     const id = `med_${randomUUID().replace(/-/g, '')}`;
     const schedule = [...new Set(body.schedule)].sort();
+    // A course that has already ended is not active, whatever was sent
+    const status = body.end_date < doses.localDate() ? 'past' : body.status;
 
     try {
       const result = await query(
@@ -125,7 +170,7 @@ class MedicationController {
         ) RETURNING *`,
         [
           id, req.user.id, body.name.trim(), body.type.trim(), body.dosage.trim(),
-          JSON.stringify(schedule), body.start_date, body.end_date, body.status,
+          JSON.stringify(schedule), body.start_date, body.end_date, status,
           body.prescribed_by.trim(), body.issued_date, body.indication.trim(),
           body.refills_remaining, body.supply_unit.trim(), body.next_refill_date || null,
           body.notes === undefined || body.notes === null ? null : body.notes.trim()
@@ -251,30 +296,10 @@ class MedicationController {
 
   static async list(req, res) {
     try {
-      const result = await query(
-        `SELECT m.*,
-          COALESCE(
-            json_agg(
-              json_build_object(
-                'id', ma.id,
-                'type', ma.type,
-                'file_name', ma.file_name,
-                'content_type', ma.content_type,
-                'url', '/api/medications/' || m.id || '/attachments/' || ma.id,
-                'created_at', ma.created_at
-              )
-              ORDER BY ma.created_at
-            ) FILTER (WHERE ma.id IS NOT NULL),
-            '[]'::json
-          ) AS attachments
-        FROM medications m
-        LEFT JOIN medication_attachments ma ON ma.medication_id = m.id
-        WHERE m.patient_id = $1
-        GROUP BY m.id
-        ORDER BY m.start_date DESC, m.created_at DESC`,
-        [req.user.id]
-      );
-      return res.json({ data: result.rows.map(medicationResponse) });
+      // Don't wait for the job: a course that ended reads as past straight away
+      await doses.completeFinishedCourses(undefined, { patientId: req.user.id });
+      const rows = await fetchMedications(undefined, req.user.id);
+      return res.json({ data: rows });
     } catch (error) {
       console.error('Error listing medications:', error);
       return res.status(500).json({
@@ -282,6 +307,89 @@ class MedicationController {
       });
     }
   }
+
+  // PATCH /api/medications/:medicationId/schedule   body: { schedule: ["07:30", "19:30"] }
+  static async updateSchedule(req, res) {
+    const schedule = req.body && req.body.schedule;
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await doses.changeSchedule(client, {
+        patientId: req.user.id,
+        medicationId: req.params.medicationId,
+        schedule,
+      });
+      const [medication] = await fetchMedications(client, req.user.id, req.params.medicationId);
+      await client.query('COMMIT');
+      return res.json({ data: medication });
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+      if (error instanceof doses.DoseError) {
+        if (error.fields) return validationError(res, error.fields);
+        return res.status(error.status).json({ error: { code: error.code, message: error.message } });
+      }
+      console.error('Error changing medication schedule:', error);
+      return res.status(500).json({
+        error: { code: 'INTERNAL_ERROR', message: 'Unable to change the medication times.' }
+      });
+    } finally {
+      client.release();
+    }
+  }
+
+  // GET /api/medications/doses?date=YYYY-MM-DD (default: today, South African time)
+  static async listDoses(req, res) {
+    const day = req.query.date === undefined ? doses.localDate() : req.query.date;
+    if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day) ||
+        Number.isNaN(new Date(`${day}T00:00:00.000Z`).getTime()) ||
+        new Date(`${day}T00:00:00.000Z`).toISOString().slice(0, 10) !== day) {
+      return validationError(res, { date: 'Must be an ISO 8601 date in YYYY-MM-DD format.' });
+    }
+
+    try {
+      await doses.refreshDoses(undefined, { patientId: req.user.id });
+      const rows = await doses.listDosesForDay(undefined, req.user.id, day);
+      return res.json({ data: { date: day, time_zone: doses.ZONE, doses: rows } });
+    } catch (error) {
+      console.error('Error listing medication doses:', error);
+      return res.status(500).json({
+        error: { code: 'INTERNAL_ERROR', message: 'Unable to retrieve medication doses.' }
+      });
+    }
+  }
+
+  // POST /api/medications/doses/:doseId/taken   body: { taken_at? }
+  // POST /api/medications/doses/:doseId/skipped
+  static logDose(status) {
+    return async (req, res) => {
+      if (!/^\d{1,18}$/.test(req.params.doseId)) {
+        return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Dose not found.' } });
+      }
+      const takenAt = req.body && req.body.taken_at;
+      if (takenAt !== undefined && takenAt !== null && typeof takenAt !== 'string') {
+        return validationError(res, { taken_at: 'Must be an ISO 8601 date-time.' });
+      }
+
+      try {
+        const dose = await doses.recordDose(undefined, {
+          patientId: req.user.id,
+          doseId: req.params.doseId,
+          status,
+          takenAt: takenAt || null,
+        });
+        return res.json({ data: dose });
+      } catch (error) {
+        if (error instanceof doses.DoseError) {
+          return res.status(error.status).json({ error: { code: error.code, message: error.message } });
+        }
+        console.error('Error logging medication dose:', error);
+        return res.status(500).json({
+          error: { code: 'INTERNAL_ERROR', message: 'Unable to log the dose.' }
+        });
+      }
+    };
+  }
 }
 
 module.exports = MedicationController;
+module.exports.fetchMedications = fetchMedications;

@@ -162,6 +162,43 @@ router.get('/auth/google/callback', UserController.googleAuthCallback);
 
 /**
  * @swagger
+ * /api/users/auth/firebase:
+ *   post:
+ *     summary: Google sign-in / sign-up from the mobile app (Firebase ID token)
+ *     description: >
+ *       Verifies a Firebase ID token from Google sign-in, then signs in the
+ *       patient with that Google account, links it to an existing account
+ *       with the same email, or creates a new patient. Replies like /login,
+ *       plus profile_complete (false until /auth/complete-profile is called).
+ *     tags: [Google OAuth]
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [id_token]
+ *             properties:
+ *               id_token:
+ *                 type: string
+ *     responses:
+ *       200:
+ *         description: Signed in (new or existing patient)
+ *       400:
+ *         description: id_token missing (VALIDATION_ERROR)
+ *       401:
+ *         description: Token invalid, not Google, or email unverified (INVALID_FIREBASE_TOKEN)
+ *       403:
+ *         description: Account inactive (ACCOUNT_DISABLED)
+ *       423:
+ *         description: Account frozen (ACCOUNT_FROZEN)
+ *       503:
+ *         description: FIREBASE_PROJECT_ID not set (FIREBASE_NOT_CONFIGURED)
+ */
+router.post('/auth/firebase', preventAuthenticated, UserController.firebaseLogin);
+
+/**
+ * @swagger
  * /api/users/auth/complete-profile:
  *   post:
  *     summary: Complete OAuth profile for new users
@@ -855,6 +892,15 @@ router.post('/doctor/verify-otp', preventAuthenticated, DoctorController.verifyO
 router.post('/doctor/verify-email', preventAuthenticated, DoctorController.verifyEmail);
 router.post('/doctor/resend-verification', preventAuthenticated, DoctorController.resendVerificationEmail);
 
+// Doctor forgot / reset password (no auth). The patient routes above only
+// look in the patients table, so doctors need their own pair:
+//   POST /doctor/forgot-password  { email }  -> emails a 6-digit code
+//   POST /doctor/reset-password   { email, otp, new_password, confirm_password }
+// Like the patient routes, these take no auth middleware: a stale token left
+// in the browser must not block someone who has forgotten their password.
+router.post('/doctor/forgot-password', DoctorController.forgotPassword);
+router.post('/doctor/reset-password', DoctorController.resetPassword);
+
 // Medical aid catalogue — doctors pick from it, patients read the names.
 router.get('/medical-aids', authMiddleware, DoctorController.getMedicalAidCatalogue);
 
@@ -950,6 +996,16 @@ router.post('/doctor/logout', authMiddleware, requireRole('doctor'), DoctorContr
  *         description: Unauthorized
  */
 router.get('/doctor/sessions', authMiddleware, requireRole('doctor'), DoctorController.getSessions);
+router.post('/doctor/sessions/revoke-others', authMiddleware, requireRole('doctor'), DoctorController.revokeOtherSessions);
+router.delete('/doctor/sessions/:sessionId', authMiddleware, requireRole('doctor'), DoctorController.revokeSession);
+router.post('/doctor/change-password', authMiddleware, requireRole('doctor'), DoctorController.changePassword);
+
+// Two-factor sign-in (email code on the first sign-in of the day per browser).
+// On: POST start emails a code, POST enable confirms it. Off: password.
+// The sign-in code itself is checked by POST /doctor/verify-otp.
+router.post('/doctor/2fa/start', authMiddleware, requireRole('doctor'), DoctorController.startTwoFactorEnable);
+router.post('/doctor/2fa/enable', authMiddleware, requireRole('doctor'), DoctorController.confirmTwoFactorEnable);
+router.post('/doctor/2fa/disable', authMiddleware, requireRole('doctor'), DoctorController.disableTwoFactor);
 
 /**
  * @swagger
@@ -1350,6 +1406,211 @@ router.get('/admin/activity-log', authMiddleware, requireRole('admin'), AdminCon
 // Pharmacy directory and admission to the partnership network.
 router.get('/admin/pharmacies', authMiddleware, requireRole('admin'), AdminController.listPharmacies);
 router.patch('/admin/pharmacies/:pharmacyId/status', authMiddleware, requireRole('admin'), AdminController.setPharmacyStatus);
+
+/**
+ * @swagger
+ * /api/users/admin/pharmacies/{pharmacyId}:
+ *   get:
+ *     summary: One pharmacy for the admin View panel (everything but the password hash)
+ *     tags: [Admins]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: pharmacyId
+ *         required: true
+ *         schema: { type: integer }
+ *     responses:
+ *       200: { description: Pharmacy }
+ *       400: { description: Invalid id }
+ *       404: { description: Not found }
+ */
+router.get('/admin/pharmacies/:pharmacyId', authMiddleware, requireRole('admin'), AdminController.getPharmacy);
+
+/**
+ * @swagger
+ * /api/users/admin/patients:
+ *   get:
+ *     summary: List patients (admin directory, no clinical or ID fields)
+ *     tags: [Admins]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: limit
+ *         schema: { type: integer, default: 50, maximum: 200 }
+ *       - in: query
+ *         name: offset
+ *         schema: { type: integer, default: 0 }
+ *       - in: query
+ *         name: status
+ *         schema: { type: string }
+ *     responses:
+ *       200:
+ *         description: "data: { total, limit, offset, patients[] }"
+ *       401:
+ *         description: Unauthorized
+ *       403:
+ *         description: Not an admin
+ */
+router.get('/admin/patients', authMiddleware, requireRole('admin'), AdminController.listPatients);
+
+/**
+ * @swagger
+ * /api/users/admin/doctors:
+ *   get:
+ *     summary: List doctors (admin directory)
+ *     tags: [Admins]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: limit
+ *         schema: { type: integer, default: 50, maximum: 200 }
+ *       - in: query
+ *         name: offset
+ *         schema: { type: integer, default: 0 }
+ *       - in: query
+ *         name: status
+ *         schema: { type: string }
+ *     responses:
+ *       200:
+ *         description: "data: { total, limit, offset, doctors[] }"
+ *       401:
+ *         description: Unauthorized
+ *       403:
+ *         description: Not an admin
+ */
+router.get('/admin/doctors', authMiddleware, requireRole('admin'), AdminController.listDoctors);
+
+/**
+ * @swagger
+ * /api/users/admin/patients/{patientId}:
+ *   get:
+ *     summary: One patient for the admin View panel (no clinical or ID fields; the view is audit-logged)
+ *     tags: [Admins]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: patientId
+ *         required: true
+ *         schema: { type: integer }
+ *     responses:
+ *       200: { description: Patient }
+ *       404: { description: Not found }
+ * /api/users/admin/patients/{patientId}/status:
+ *   patch:
+ *     summary: Set a patient's status (leaving 'active' revokes their sessions)
+ *     tags: [Admins]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: patientId
+ *         required: true
+ *         schema: { type: integer }
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             properties:
+ *               status: { type: string, enum: [active, suspended, blocked, pending] }
+ *     responses:
+ *       200: { description: Updated patient }
+ *       400: { description: Bad id or status }
+ *       404: { description: Not found }
+ * /api/users/admin/doctors/{doctorId}:
+ *   get:
+ *     summary: One doctor for the admin View panel
+ *     tags: [Admins]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: doctorId
+ *         required: true
+ *         schema: { type: integer }
+ *     responses:
+ *       200: { description: Doctor }
+ *       404: { description: Not found }
+ * /api/users/admin/doctors/{doctorId}/status:
+ *   patch:
+ *     summary: Set a doctor's status (leaving 'active' revokes their sessions)
+ *     tags: [Admins]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: doctorId
+ *         required: true
+ *         schema: { type: integer }
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             properties:
+ *               status: { type: string, enum: [active, suspended, blocked, pending] }
+ *     responses:
+ *       200: { description: Updated doctor }
+ *       400: { description: Bad id or status }
+ *       404: { description: Not found }
+ */
+router.get('/admin/patients/:patientId', authMiddleware, requireRole('admin'), AdminController.getPatient);
+router.patch('/admin/patients/:patientId/status', authMiddleware, requireRole('admin'), AdminController.setPatientStatus);
+router.get('/admin/doctors/:doctorId', authMiddleware, requireRole('admin'), AdminController.getDoctor);
+router.patch('/admin/doctors/:doctorId/status', authMiddleware, requireRole('admin'), AdminController.setDoctorStatus);
+
+/**
+ * @swagger
+ * /api/users/admin/dashboard/summary:
+ *   get:
+ *     summary: Dashboard stat cards, user distribution and alert tiles
+ *     tags: [Admins]
+ *     security:
+ *       - bearerAuth: []
+ *     responses:
+ *       200:
+ *         description: "data: { counts, revenue, alerts }"
+ * /api/users/admin/dashboard/activity:
+ *   get:
+ *     summary: Prescriptions and orders per bucket for the Activity Trend chart (SA time)
+ *     tags: [Admins]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: range
+ *         schema: { type: string, enum: [daily, monthly, yearly], default: monthly }
+ *     responses:
+ *       200:
+ *         description: "data: { range, buckets: [{ label, start, prescriptions, orders }] }"
+ *       400: { description: Unknown range }
+ * /api/users/admin/users/recent:
+ *   get:
+ *     summary: Newest sign-ups across patients, doctors and pharmacies
+ *     tags: [Admins]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: role
+ *         schema: { type: string, enum: [all, patient, doctor, pharmacy], default: all }
+ *       - in: query
+ *         name: limit
+ *         schema: { type: integer, default: 10, maximum: 50 }
+ *     responses:
+ *       200:
+ *         description: "data: { role, users: [{ id, role, name, email, status, profile_image, created_at }] }"
+ *       400: { description: Unknown role }
+ */
+router.get('/admin/dashboard/summary', authMiddleware, requireRole('admin'), AdminController.getDashboardSummary);
+router.get('/admin/dashboard/activity', authMiddleware, requireRole('admin'), AdminController.getDashboardActivity);
+router.get('/admin/users/recent', authMiddleware, requireRole('admin'), AdminController.getRecentUsers);
 
 router.get('/admin/security/dashboard', authMiddleware, requireRole('admin'), AdminController.getSecurityDashboard);
 
@@ -1973,6 +2234,9 @@ router.get('/doctor/notifications', authMiddleware, requireRole('doctor'), Docto
 router.patch('/doctor/notifications/read-all', authMiddleware, requireRole('doctor'), DoctorNotificationController.markAllRead);
 router.patch('/doctor/notifications/:id/read', authMiddleware, requireRole('doctor'), DoctorNotificationController.setRead);
 router.delete('/doctor/notifications/:id', authMiddleware, requireRole('doctor'), DoctorNotificationController.remove);
+// The browsers that show the doctor's notifications outside the portal.
+router.post('/doctor/push-token', authMiddleware, requireRole('doctor'), DoctorNotificationController.registerPushToken);
+router.delete('/doctor/push-token', authMiddleware, requireRole('doctor'), DoctorNotificationController.removePushToken);
 
 /**
  * Stripe Payment Routes (Enhanced Stripe Integration)
@@ -2057,6 +2321,7 @@ router.get('/phr/allergies', authMiddleware, requireRole('patient'), PHRControll
 router.get('/phr/conditions', authMiddleware, requireRole('patient'), PHRController.getMedicalConditions);
 router.get('/phr/appointments', authMiddleware, requireRole('patient'), PHRController.getUpcomingAppointments);
 router.get('/phr/history', authMiddleware, requireRole('patient'), PHRController.getHealthHistory);
+router.get('/phr/vitals/kinds', authMiddleware, PHRController.getVitalKinds);
 router.get('/phr/vitals', authMiddleware, requireRole('patient'), PHRController.getHealthVitals);
 router.get('/phr/vitals/range', authMiddleware, requireRole('patient'), PHRController.getHealthVitalsRange);
 router.get('/phr/documents', authMiddleware, requireRole('patient'), PHRController.getPHRDocuments);
@@ -2114,7 +2379,9 @@ router.get('/partnerships/compliance/pharmacy/:pharmacyId', authMiddleware, requ
 router.get('/partnerships/compliance/report', authMiddleware, requireRole('admin'), PharmacyPartnershipController.getComplianceReport);
 
 // Pharmacy Tier Management
-router.post('/pharmacy/upgrade-tier', authMiddleware, requireRole('pharmacy'), PharmacyPartnershipController.upgradePharmacyTier);
+// Switched off while every pharmacy is on Basic: it took no payment, so any
+// pharmacy could make itself Premium. Admins move pharmacies between groups.
+router.post('/pharmacy/upgrade-tier', authMiddleware, requireRole('pharmacy'), PharmacyPartnershipController.tierUpgradesDisabled);
 router.get('/pharmacy/current-tier', authMiddleware, requireRole('pharmacy'), PharmacyPartnershipController.getCurrentTier);
 
 /**

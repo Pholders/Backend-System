@@ -9,13 +9,74 @@ const Session = require('../models/Session');
 const AuditLog = require('../models/AuditLog');
 const PasswordValidator = require('../utils/passwordValidator');
 const emailService = require('../services/emailService');
+const adminNotifications = require('../services/adminNotifications');
 const GeolocationService = require('../services/geolocationService');
 const GeocodingService = require('../services/geocodingService');
 const storage = require('../services/storage');
+const doctorNotifications = require('../services/doctorNotifications');
 const { normalizeSupportedImage } = require('../utils/imageUpload');
 const { containerMemoryLimitBytes } = require('../utils/containerMemory');
+const {
+  issueTrustedToday,
+  isTrustedToday,
+  MAX_WRONG_LOGIN_CODES,
+  LOGIN_CODE_MINUTES,
+} = require('../utils/doctorTwoFactor');
 
 const DOCTOR_PROFILE_IMAGE_FOLDER = 'doctor-profile-images';
+
+// Password reset: how long an emailed code lasts, and how many wrong codes
+// are allowed before it stops working.
+const DOCTOR_RESET_CODE_MINUTES = 15;
+const DOCTOR_RESET_MAX_WRONG_CODES = 5;
+
+/**
+ * Issue the doctor's JWT, record the session and answer the sign-in.
+ *
+ * Shared by the password login and the two-factor code step, so both hand
+ * back the same 24-hour token and the same response shape.
+ */
+async function startDoctorSession(req, res, doctor, { ipAddress, userAgent, trustedDeviceToken } = {}) {
+  const token = jwt.sign(
+    {
+      id: doctor.id,
+      email: doctor.email,
+      role: 'doctor',
+      firstName: doctor.first_name,
+      lastName: doctor.last_name
+    },
+    process.env.JWT_SECRET || 'jwtSecret',
+    { expiresIn: '24h' }
+  );
+
+  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+  await Session.create(doctor.id, 'doctor', tokenHash, ipAddress, userAgent, {
+    userAgent,
+    ipAddress,
+    timestamp: new Date().toISOString()
+  });
+
+  await AuditLog.logSecurityEvent(req, doctor.id, 'doctor', doctor.email, 'login', 'success');
+
+  return res.status(200).json({
+    success: true,
+    message: 'Login successful. You can now sign prescriptions.',
+    data: {
+      token,
+      doctorId: doctor.id,
+      firstName: doctor.first_name,
+      lastName: doctor.last_name,
+      email: doctor.email,
+      hpcsaNumber: doctor.hpcsa_number,
+      ...(trustedDeviceToken ? { trustedDeviceToken } : {}),
+      sessionInfo: {
+        expiresIn: '8 hours',
+        canSignPrescriptions: true,
+        createdAt: new Date().toISOString()
+      }
+    }
+  });
+}
 
 // One removal peaks at roughly 1GB of resident memory, so anything under
 // this has no business attempting it. The margin is for the rest of the
@@ -83,7 +144,8 @@ const EDITABLE_PROFILE_COLUMNS = new Set([
   'first_name', 'last_name', 'phone', 'specialization', 'experience',
   'clinic_name', 'city', 'province', 'suburb', 'qualification', 'address',
   'clinic_address', 'zip_code', 'consultation_fee', 'currency', 'bio',
-  'details', 'availability', 'opens_at', 'closes_at', 'latitude', 'longitude'
+  'details', 'availability', 'opens_at', 'closes_at', 'latitude', 'longitude',
+  'notification_preferences'
 ]);
 
 // Fields a client may echo back from GET /doctor/profile but cannot change
@@ -91,7 +153,7 @@ const EDITABLE_PROFILE_COLUMNS = new Set([
 const READ_ONLY_PROFILE_COLUMNS = new Set([
   'id', 'email', 'password_hash', 'hpcsa_number', 'profile_image', 'status',
   'email_verified', 'email_verified_at', 'rating', 'review_count', 'full_name',
-  'created_at', 'updated_at'
+  'tier', 'created_at', 'updated_at', 'two_fa_enabled'
 ]);
 
 // Names from the published API docs that don't follow from camelCase alone.
@@ -288,6 +350,7 @@ class DoctorController {
 
       // Log successful signup
       await AuditLog.logSecurityEvent(req, newDoctor.id, 'doctor', email, 'signup', 'success');
+      adminNotifications.providerJoined('doctor', newDoctor);
 
       delete newDoctor.password_hash;
 
@@ -369,57 +432,29 @@ class DoctorController {
         });
       }
 
-      // ✅ Generate JWT token for authentication (24 hours)
-      const token = jwt.sign(
-        {
-          id: doctor.id,
-          email: doctor.email,
-          role: 'doctor',
-          firstName: doctor.first_name,
-          lastName: doctor.last_name
-        },
-        process.env.JWT_SECRET || 'jwtSecret',
-        { expiresIn: '24h' }
-      );
-
-      // ✅ Create session with token hash
-      const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
-      
-      const deviceInfo = {
-        userAgent: userAgent,
-        ipAddress: ipAddress,
-        timestamp: new Date().toISOString()
-      };
-      
-      const session = await Session.create(
-        doctor.id,
-        'doctor',
-        tokenHash,
-        ipAddress,
-        userAgent,
-        deviceInfo
-      );
-
-      // Log successful login
-      await AuditLog.logSecurityEvent(req, doctor.id, 'doctor', email, 'login', 'success');
-
-      res.status(200).json({
-        success: true,
-        message: 'Login successful. You can now sign prescriptions.',
-        data: {
-          token,
-          doctorId: doctor.id,
-          firstName: doctor.first_name,
-          lastName: doctor.last_name,
-          email: doctor.email,
-          hpcsaNumber: doctor.hpcsa_number,
-          sessionInfo: {
-            expiresIn: '8 hours',
-            canSignPrescriptions: true,
-            createdAt: new Date().toISOString()
-          }
+      // Two-factor: the first sign-in of the day on this browser needs the
+      // emailed code. The session is only created once it is verified.
+      if (doctor.two_fa_enabled && !isTrustedToday(req.body.trusted_device_token, doctor)) {
+        const otp = await OTP.create(doctor.id, 'login', 'doctor', LOGIN_CODE_MINUTES);
+        try {
+          await emailService.sendOTP(doctor.email, otp.otp_code, doctor.first_name);
+        } catch (emailError) {
+          console.error('Doctor sign-in code email failed:', emailError.message);
+          await AuditLog.logSecurityEvent(req, doctor.id, 'doctor', email, 'otp_generated', 'failed', `Email error: ${emailError.message}`);
+          return res.status(500).json({
+            success: false,
+            message: 'We could not email your sign-in code. Please try again in a few minutes.'
+          });
         }
-      });
+        await AuditLog.logSecurityEvent(req, doctor.id, 'doctor', email, 'otp_generated', 'success', 'Two-factor sign-in');
+        return res.status(200).json({
+          success: true,
+          message: 'We emailed you a 6-digit sign-in code.',
+          data: { requiresOtp: true, email: doctor.email, expiresInMinutes: LOGIN_CODE_MINUTES }
+        });
+      }
+
+      return startDoctorSession(req, res, doctor, { ipAddress, userAgent });
 
     } catch (error) {
       console.error('Doctor login error:', error);
@@ -432,94 +467,150 @@ class DoctorController {
   }
 
   /**
-   * Verify OTP and complete login
+   * Complete a two-factor sign-in with the emailed code.
+   * Body: { email, otp_code }
+   *
+   * Signs the doctor in exactly as a normal login does, and also returns a
+   * trustedDeviceToken: sent back with later logins, it skips the code on this
+   * browser until midnight. Wrong codes count towards the same hourly lockout
+   * as wrong passwords, and once it is reached the code stops working.
    */
   static async verifyOTP(req, res) {
     try {
-      const { email, otp_code } = req.body;
-
+      const email = String(req.body?.email || '').trim();
+      const code = String(req.body?.otp_code || req.body?.otp || '').trim();
       const ipAddress = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket.remoteAddress;
-      const userAgent = req.headers['user-agent'];
+      const userAgent = req.headers['user-agent'] || 'unknown';
 
-      if (!email || !otp_code) {
-        await AuditLog.logSecurityEvent(req, null, 'doctor', email, 'otp_verified', 'failed', 'Missing email or OTP');
+      if (!email || !code) {
         return res.status(400).json({
           success: false,
-          message: 'Email and OTP code are required'
+          message: 'Enter the 6-digit code from the email'
         });
       }
 
       const doctor = await Doctor.findByEmail(email);
       if (!doctor) {
-        await AuditLog.logSecurityEvent(req, null, 'doctor', email, 'otp_verified', 'failed', 'Doctor not found');
-        return res.status(403).json({
+        await AuditLog.logSecurityEvent(req, null, 'doctor', email, 'otp_failed', 'failed', 'Doctor not found');
+        return res.status(401).json({
           success: false,
-          message: 'No doctor account found with this email. Please use the correct login page.'
+          message: 'That code is wrong or has expired. Sign in again to get a new one.'
         });
       }
 
-      const otpResult = await OTP.verify(doctor.id, otp_code, 'login', 'doctor');
+      const failedAttempts = await AuditLog.getFailedLoginAttempts(email, 1);
+      if (failedAttempts >= MAX_WRONG_LOGIN_CODES) {
+        await query(
+          `UPDATE otps SET is_used = true
+           WHERE user_id = $1 AND user_type = 'doctor' AND purpose = 'login' AND is_used = false`,
+          [doctor.id]
+        );
+        return res.status(429).json({
+          success: false,
+          message: 'Too many failed attempts. Please wait an hour, then sign in again.'
+        });
+      }
+
+      const otpResult = await OTP.verify(doctor.id, code, 'login', 'doctor');
       if (!otpResult.valid) {
         await AuditLog.logSecurityEvent(req, doctor.id, 'doctor', email, 'otp_failed', 'failed', 'Invalid or expired OTP');
         return res.status(401).json({
           success: false,
-          message: 'Invalid or expired OTP code'
+          message: 'That code is wrong or has expired. Check the latest email, or sign in again to get a new one.'
         });
       }
 
-      delete doctor.password_hash;
-
-      const token = jwt.sign(
-        {
-          id: doctor.id,
-          email: doctor.email,
-          role: 'doctor',
-          type: 'doctor'
-        },
-        process.env.JWT_SECRET,
-        { expiresIn: '7d' }
-      );
-
-      // Create session
-      const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
-      const deviceInfo = {
-        userAgent: userAgent,
-        ipAddress: ipAddress,
-        timestamp: new Date().toISOString()
-      };
-      
-      const session = await Session.create(
-        doctor.id,
-        'doctor',
-        tokenHash,
+      await AuditLog.logSecurityEvent(req, doctor.id, 'doctor', email, 'otp_verified', 'success', 'Two-factor sign-in');
+      return startDoctorSession(req, res, doctor, {
         ipAddress,
         userAgent,
-        deviceInfo
-      );
-
-      // Log successful login
-      await AuditLog.logSecurityEvent(req, doctor.id, 'doctor', email, 'login', 'success');
-
-      res.status(200).json({
-        success: true,
-        message: 'Login successful',
-        data: {
-          doctor,
-          token,
-          session: {
-            id: session.id,
-            expiresAt: session.expires_at
-          }
-        }
+        trustedDeviceToken: issueTrustedToday(doctor),
       });
 
     } catch (error) {
       console.error('Doctor verify OTP error:', error);
       res.status(500).json({
         success: false,
-        message: 'Error verifying OTP',
+        message: 'Error verifying your code',
         error: error.message
       });
+    }
+  }
+
+  /**
+   * Two-factor settings for the signed-in doctor.
+   *
+   * Turning it on emails a code that must be entered, which proves the email
+   * address actually receives them before the doctor depends on it. Turning
+   * it off needs the current password.
+   */
+  static async startTwoFactorEnable(req, res) {
+    try {
+      const doctor = await Doctor.findById(req.user.id);
+      if (!doctor) return res.status(404).json({ success: false, message: 'Doctor not found' });
+      if (doctor.two_fa_enabled) {
+        return res.status(400).json({ success: false, message: 'Two-factor sign-in is already on' });
+      }
+      const otp = await OTP.create(doctor.id, 'twofa_enable', 'doctor', LOGIN_CODE_MINUTES);
+      await emailService.sendOTP(doctor.email, otp.otp_code, doctor.first_name);
+      await AuditLog.logSecurityEvent(req, doctor.id, 'doctor', doctor.email, 'twofa_enable_started', 'success', 'method=email');
+      res.json({
+        success: true,
+        message: `We emailed a 6-digit code to ${doctor.email}. Enter it to turn on two-factor sign-in.`,
+        data: { email: doctor.email }
+      });
+    } catch (error) {
+      console.error('Doctor 2FA start error:', error);
+      res.status(500).json({ success: false, message: 'We could not send the code. Please try again.' });
+    }
+  }
+
+  static async confirmTwoFactorEnable(req, res) {
+    try {
+      const code = String(req.body?.code || '').trim();
+      if (!code) return res.status(400).json({ success: false, message: 'Enter the 6-digit code from the email' });
+      const doctor = await Doctor.findById(req.user.id);
+      if (!doctor) return res.status(404).json({ success: false, message: 'Doctor not found' });
+
+      const check = await OTP.verify(doctor.id, code, 'twofa_enable', 'doctor');
+      if (!check.valid) {
+        await AuditLog.logSecurityEvent(req, doctor.id, 'doctor', doctor.email, 'twofa_enable_verify', 'failed', check.message);
+        return res.status(400).json({
+          success: false,
+          message: 'That code is wrong or has expired. Request a new one and try again.'
+        });
+      }
+      await Doctor.update(doctor.id, { two_fa_enabled: true });
+      await AuditLog.logSecurityEvent(req, doctor.id, 'doctor', doctor.email, 'twofa_enabled', 'success');
+      res.json({
+        success: true,
+        message: 'Two-factor sign-in is on. Each browser will ask for an emailed code on the first sign-in of the day.',
+        // This browser has just proved the code, so it need not ask again today.
+        data: { twoFaEnabled: true, trustedDeviceToken: issueTrustedToday(doctor) }
+      });
+    } catch (error) {
+      console.error('Doctor 2FA enable error:', error);
+      res.status(500).json({ success: false, message: 'We could not turn on two-factor sign-in' });
+    }
+  }
+
+  static async disableTwoFactor(req, res) {
+    try {
+      const password = String(req.body?.current_password || req.body?.currentPassword || '');
+      if (!password) return res.status(400).json({ success: false, message: 'Enter your current password' });
+      const doctor = await Doctor.findById(req.user.id);
+      if (!doctor) return res.status(404).json({ success: false, message: 'Doctor not found' });
+
+      if (!(await bcrypt.compare(password, doctor.password_hash))) {
+        await AuditLog.logSecurityEvent(req, doctor.id, 'doctor', doctor.email, 'twofa_disable', 'failed', 'Wrong password');
+        return res.status(400).json({ success: false, message: 'Your current password is not right' });
+      }
+      await Doctor.update(doctor.id, { two_fa_enabled: false });
+      await AuditLog.logSecurityEvent(req, doctor.id, 'doctor', doctor.email, 'twofa_disabled', 'success');
+      res.json({ success: true, message: 'Two-factor sign-in is off.', data: { twoFaEnabled: false } });
+    } catch (error) {
+      console.error('Doctor 2FA disable error:', error);
+      res.status(500).json({ success: false, message: 'We could not turn off two-factor sign-in' });
     }
   }
 
@@ -558,7 +649,7 @@ class DoctorController {
     try {
       const doctorId = req.user.id;
 
-      const sessions = await Session.getUserActiveSessions(doctorId);
+      const sessions = await Session.getUserActiveSessions(doctorId, 'doctor');
 
       res.status(200).json({
         success: true,
@@ -579,14 +670,265 @@ class DoctorController {
   }
 
   /**
+   * Sign out one of the doctor's other devices. Only their own sessions can
+   * be ended, and the one making the request is not among them: that is
+   * what Log out is for.
+   */
+  static async revokeSession(req, res) {
+    try {
+      const doctorId = req.user.id;
+      const sessionId = String(req.params.sessionId || '');
+      if (!sessionId) {
+        return res.status(400).json({ success: false, message: 'Session id required' });
+      }
+      if (req.authSession?.id && String(req.authSession.id) === sessionId) {
+        return res.status(400).json({
+          success: false,
+          message: 'That is this device. Use Log out to sign out here.'
+        });
+      }
+
+      const revoked = await Session.revokeOwn(sessionId, doctorId, 'doctor');
+      if (!revoked) {
+        return res.status(404).json({ success: false, message: 'No such active session' });
+      }
+      await AuditLog.logSecurityEvent(req, doctorId, 'doctor', req.user.email, 'session_revoked', 'success');
+      res.json({ success: true, data: { sessionId } });
+    } catch (error) {
+      console.error('Revoke session error:', error);
+      res.status(500).json({ success: false, message: 'Error signing out that device' });
+    }
+  }
+
+  /**
+   * Sign out every device except the one making the request.
+   */
+  static async revokeOtherSessions(req, res) {
+    try {
+      const doctorId = req.user.id;
+      const currentSessionId = req.authSession?.id;
+      if (!currentSessionId) {
+        return res.status(400).json({
+          success: false,
+          message: 'This sign-in has no session to keep, so nothing was changed'
+        });
+      }
+      const revoked = await Session.revokeAllExcept(doctorId, 'doctor', currentSessionId, 'Signed out by the doctor');
+      await AuditLog.logSecurityEvent(req, doctorId, 'doctor', req.user.email, 'sessions_revoked', 'success', `${revoked.length} other sessions`);
+      res.json({ success: true, data: { revoked: revoked.length } });
+    } catch (error) {
+      console.error('Revoke other sessions error:', error);
+      res.status(500).json({ success: false, message: 'Error signing out your other devices' });
+    }
+  }
+
+  /**
+   * Change the password while signed in. Needs the current one, follows the
+   * signup rules, and signs out every other device: someone who knew the
+   * old password should not stay signed in with it.
+   */
+  static async changePassword(req, res) {
+    try {
+      const doctorId = req.user.id;
+      const { currentPassword, newPassword } = req.body || {};
+      if (!currentPassword || !newPassword) {
+        return res.status(400).json({
+          success: false,
+          message: 'Your current password and a new one are both needed'
+        });
+      }
+
+      const doctor = await Doctor.findById(doctorId);
+      if (!doctor) {
+        return res.status(404).json({ success: false, message: 'Doctor not found' });
+      }
+
+      const matches = await bcrypt.compare(String(currentPassword), doctor.password_hash);
+      if (!matches) {
+        await AuditLog.logSecurityEvent(req, doctorId, 'doctor', doctor.email, 'password_change', 'failed', 'Wrong current password');
+        return res.status(400).json({ success: false, message: 'Your current password is not right' });
+      }
+
+      if (String(newPassword) === String(currentPassword)) {
+        return res.status(400).json({
+          success: false,
+          message: 'The new password must be different from the current one'
+        });
+      }
+
+      const validation = PasswordValidator.validate(String(newPassword));
+      if (!validation.valid) {
+        return res.status(400).json({
+          success: false,
+          message: validation.errors.join('. '),
+          errors: validation.errors
+        });
+      }
+
+      const password_hash = await bcrypt.hash(String(newPassword), 10);
+      await Doctor.update(doctorId, { password_hash });
+
+      let signedOut = 0;
+      if (req.authSession?.id) {
+        signedOut = (await Session.revokeAllExcept(doctorId, 'doctor', req.authSession.id, 'Password changed')).length;
+      }
+      await AuditLog.logSecurityEvent(req, doctorId, 'doctor', doctor.email, 'password_change', 'success');
+
+      res.json({ success: true, message: 'Password changed', data: { otherDevicesSignedOut: signedOut } });
+    } catch (error) {
+      console.error('Change password error:', error);
+      res.status(500).json({ success: false, message: 'Error changing your password' });
+    }
+  }
+
+  /**
+   * Forgot password: email the doctor a 6-digit reset code.
+   *
+   * The patient flow (POST /users/forgot-password) only looks in the patients
+   * table, so a doctor's email was never found there. Doctors get their own
+   * pair of endpoints. The answer is the same whether or not the email has an
+   * account, so the form cannot be used to find out who is registered.
+   */
+  static async forgotPassword(req, res) {
+    const genericResponse = {
+      success: true,
+      message: 'If a doctor account exists for this email, a 6-digit reset code has been sent. Check your inbox and spam folder.'
+    };
+    try {
+      const email = String(req.body?.email || '').trim();
+      if (!email) {
+        return res.status(400).json({ success: false, message: 'Enter your email address' });
+      }
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return res.status(400).json({ success: false, message: 'Enter a valid email address' });
+      }
+
+      const doctor = await Doctor.findByEmail(email);
+      if (!doctor) {
+        await AuditLog.logSecurityEvent(req, null, 'doctor', email, 'forgot_password', 'failed', 'Doctor not found');
+        return res.json(genericResponse);
+      }
+
+      // Creating a code marks any earlier unused reset code as used.
+      const otp = await OTP.create(doctor.id, 'password_reset', 'doctor', DOCTOR_RESET_CODE_MINUTES);
+      try {
+        await emailService.sendPasswordResetOTP(doctor.email, otp.otp_code, doctor.first_name);
+      } catch (emailError) {
+        console.error('Doctor password reset email failed:', emailError.message);
+        await AuditLog.logSecurityEvent(req, doctor.id, 'doctor', email, 'forgot_password', 'failed', `Email error: ${emailError.message}`);
+        return res.status(500).json({
+          success: false,
+          message: 'We could not send the reset code. Please try again in a few minutes.'
+        });
+      }
+
+      await AuditLog.logSecurityEvent(req, doctor.id, 'doctor', email, 'forgot_password', 'success');
+      res.json(genericResponse);
+    } catch (error) {
+      console.error('Doctor forgot password error:', error);
+      res.status(500).json({ success: false, message: 'Error sending the reset code' });
+    }
+  }
+
+  /**
+   * Reset password with the emailed code.
+   *
+   * One call checks the code and sets the password, so no reset token is
+   * needed (the patient token table references patients only). The password
+   * is checked first so a weak one does not use up the code. After
+   * DOCTOR_RESET_MAX_WRONG_CODES wrong codes the code stops working and a new
+   * one must be requested. Wrong codes are logged as 'password_reset' failures,
+   * which the login lockout does not count.
+   */
+  static async resetPassword(req, res) {
+    const invalidCode = {
+      success: false,
+      message: 'That code is wrong or has expired. Check the latest email, or request a new code.'
+    };
+    try {
+      const body = req.body || {};
+      const email = String(body.email || '').trim();
+      const code = String(body.otp || body.otp_code || '').trim();
+      const newPassword = String(body.new_password || body.newPassword || '');
+      const confirmPassword = String(body.confirm_password || body.confirmPassword || '');
+
+      if (!email || !code || !newPassword) {
+        return res.status(400).json({
+          success: false,
+          message: 'Your email, the 6-digit code and a new password are all needed'
+        });
+      }
+      if (newPassword !== confirmPassword) {
+        return res.status(400).json({ success: false, message: 'The two passwords do not match' });
+      }
+      const validation = PasswordValidator.validate(newPassword);
+      if (!validation.valid) {
+        return res.status(400).json({
+          success: false,
+          message: validation.errors.join('. '),
+          errors: validation.errors
+        });
+      }
+
+      const doctor = await Doctor.findByEmail(email);
+      if (!doctor) {
+        await AuditLog.logSecurityEvent(req, null, 'doctor', email, 'password_reset', 'failed', 'Doctor not found');
+        return res.status(400).json(invalidCode);
+      }
+
+      const wrongCodes = await AuditLog.countRecentEvents(email, 'password_reset', DOCTOR_RESET_CODE_MINUTES);
+      if (wrongCodes >= DOCTOR_RESET_MAX_WRONG_CODES) {
+        // Burn the code so guessing cannot continue on it.
+        await query(
+          `UPDATE otps SET is_used = true
+           WHERE user_id = $1 AND user_type = 'doctor' AND purpose = 'password_reset' AND is_used = false`,
+          [doctor.id]
+        );
+        return res.status(429).json({
+          success: false,
+          message: 'Too many wrong codes. Request a new code and try again in 15 minutes.'
+        });
+      }
+
+      const check = await OTP.verify(doctor.id, code, 'password_reset', 'doctor');
+      if (!check.valid) {
+        await AuditLog.logSecurityEvent(req, doctor.id, 'doctor', email, 'password_reset', 'failed', check.message);
+        return res.status(400).json(invalidCode);
+      }
+
+      const password_hash = await bcrypt.hash(newPassword, 10);
+      await Doctor.update(doctor.id, { password_hash });
+
+      // Anyone who was signed in with the old password is signed out.
+      try {
+        await Session.invalidateUserSessions(doctor.id, 'doctor', 'Password reset');
+      } catch (sessionError) {
+        console.error('Doctor session invalidation after reset failed:', sessionError.message);
+      }
+      await AuditLog.logSecurityEvent(req, doctor.id, 'doctor', email, 'reset_password', 'success');
+
+      try {
+        await emailService.sendPasswordResetConfirmation(doctor.email, doctor.first_name);
+      } catch (emailError) {
+        console.error('Doctor reset confirmation email failed (non-blocking):', emailError.message);
+      }
+
+      res.json({ success: true, message: 'Your password has been reset. You can now sign in with it.' });
+    } catch (error) {
+      console.error('Doctor reset password error:', error);
+      res.status(500).json({ success: false, message: 'Error resetting your password' });
+    }
+  }
+
+  /**
    * Get Activity Log
    */
   static async getActivityLog(req, res) {
     try {
       const doctorId = req.user.id;
-      const limit = parseInt(req.query.limit) || 50;
+      const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 200);
 
-      const activityLog = await AuditLog.getUserActivity(doctorId, limit);
+      const activityLog = await AuditLog.getUserActivity(doctorId, 'doctor', limit);
 
       res.status(200).json({
         success: true,
@@ -841,6 +1183,13 @@ class DoctorController {
           success: false,
           message: 'closes_at must be later than opens_at'
         });
+      }
+
+      if (updateData.notification_preferences !== undefined) {
+        const problem = doctorNotifications.preferencesProblem(updateData.notification_preferences);
+        if (problem) {
+          return res.status(400).json({ success: false, message: problem });
+        }
       }
 
       if (updateData.availability !== undefined) {
