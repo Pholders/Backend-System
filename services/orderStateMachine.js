@@ -125,9 +125,14 @@ function assertPathValid(order, toStatus) {
  * @param {'patient'|'pharmacy'|'system'|'admin'} args.actorType
  * @param {number} [args.actorId]
  * @param {string} [args.notes]   recorded on the history row
+ * @param {boolean} [args.notifyPatient=true]  false skips the patient's
+ *   inbox and push message. Only for admin clean-up of an order the patient
+ *   no longer cares about; the history row and realtime event still happen.
  * @returns {Promise<{order: object, history: object}>}
  */
-async function transition({ orderId, toStatus, actorType, actorId = null, notes = null }) {
+async function transition({
+  orderId, toStatus, actorType, actorId = null, notes = null, notifyPatient = true,
+}) {
   if (!OrderStatusHistory.VALID_ACTOR_TYPES.includes(actorType)) {
     throw new TransitionError(`Invalid actor_type: ${actorType}`, 'INVALID_ACTOR_TYPE');
   }
@@ -211,11 +216,13 @@ async function transition({ orderId, toStatus, actorType, actorId = null, notes 
 
   // 8. Fire patient notification (best-effort — never block the transition).
   try {
-    await orderNotifications.notifyStatusChange({
-      order: updated,
-      fromStatus,
-      toStatus,
-    });
+    if (notifyPatient) {
+      await orderNotifications.notifyStatusChange({
+        order: updated,
+        fromStatus,
+        toStatus,
+      });
+    }
   } catch (err) {
     // eslint-disable-next-line no-console
     console.error(`[orderStateMachine] notification failed for order ${orderId}:`, err.message);

@@ -78,12 +78,35 @@ const admin = [authMiddleware, requireRole('admin')];
  *     responses:
  *       200: { description: Order }
  *       404: { description: Not found }
+ * /api/users/admin/orders/{orderId}/cancel:
+ *   patch:
+ *     summary: Cancel an order as an admin, for one that is stuck. Recorded as cancelled by an admin, with the reason.
+ *     tags: [Admin records]
+ *     security: [{ bearerAuth: [] }]
+ *     parameters:
+ *       - { in: path, name: orderId, required: true, schema: { type: integer } }
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [reason]
+ *             properties:
+ *               reason: { type: string, maxLength: 500, description: Saved on the order and its history; the patient sees it when notified }
+ *               notify_patient: { type: boolean, default: true, description: false skips the patient's message, for clean-up they should not hear about }
+ *     responses:
+ *       200: { description: The cancelled order, in the same shape as GET /orders/{orderId} }
+ *       400: { description: Missing or invalid reason }
+ *       404: { description: Not found }
+ *       409: { description: Already picked up, cancelled or rejected (ORDER_CLOSED) }
  */
 router.get('/orders', admin, C.listOrders);
 // Before /orders/:orderId, which would otherwise take "tracking" as an id.
 router.get('/orders/tracking/stats', admin, C.getOrderTrackingStats);
 router.get('/orders/tracking/pharmacies', admin, C.getOrderTrackingByPharmacy);
 router.get('/orders/:orderId', admin, C.getOrder);
+router.patch('/orders/:orderId/cancel', admin, C.cancelOrder);
 
 /**
  * @swagger

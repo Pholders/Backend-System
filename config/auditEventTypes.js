@@ -88,6 +88,7 @@ const AUDIT_EVENT_TYPES = [
   'prescription_record_viewed',
   'support_ticket_updated',
   'support_ticket_replied',
+  'order_cancelled_by_admin',
   'review_hidden',
   'review_unhidden',
   'review_removed_by_admin',

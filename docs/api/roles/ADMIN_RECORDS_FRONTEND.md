@@ -222,6 +222,33 @@ final status.
 
 `status_history` is oldest first, so you can render it as a timeline as it comes.
 
+### `PATCH /orders/:orderId/cancel`
+
+The admin override for an order that nobody else can close: for example one
+left `pending` after its prescription was dispensed directly, or one a
+pharmacy has stopped responding to. Pharmacies can't cancel, and patients
+can't cancel once an order is `ready`.
+
+```json
+{ "reason": "Prescription was already dispensed at the counter", "notify_patient": false }
+```
+
+| Field | |
+|---|---|
+| `reason` | Required, up to 500 characters. Saved as the order's `cancellation_reason` and on its history row. The patient sees it if they are notified. |
+| `notify_patient` | Optional, default `true`. `false` skips the patient's inbox and push message, for clean-up they should not hear about. |
+
+Returns the order in the same shape as `GET /orders/:orderId`, now `cancelled`,
+with a history step whose `actor_type` is `admin`. The pharmacy's queue updates
+in real time, and the action is written to the audit log
+(`order_cancelled_by_admin`).
+
+| Status | When |
+|---|---|
+| `400` | `reason` missing or too long, or `notify_patient` not true/false |
+| `404` | No such order |
+| `409` | Already `picked_up`, `cancelled` or `rejected` (`code: "ORDER_CLOSED"`) |
+
 ---
 
 ## 3. Payments
@@ -738,6 +765,8 @@ export function createAdminRecordsApi({ getToken, onUnauthorized }) {
     // Orders and payments
     listOrders: (q) => get('/orders', q),
     getOrder: (id) => get(`/orders/${id}`),
+    cancelOrder: (id, reason, { notifyPatient = true } = {}) =>
+      request('PATCH', `/orders/${id}/cancel`, { body: { reason, notify_patient: notifyPatient } }),
     listPayments: (q) => get('/payments', q),
     getPayment: (id) => get(`/payments/${id}`),
 
