@@ -271,6 +271,17 @@ Switched off for now. Every pharmacy is on Basic, and an admin changes a pharmac
 
 > **Claim Window**: Prescriptions have a **30-day** claim window, calculated automatically. Each prescription is one-time use per pharmacy.
 
+> ⚠️ **Do not use `POST /prescriptions/:prescriptionId/dispense` for a prescription that has an order.**
+> When a patient claims a prescription, an order is created automatically and shows up in
+> `GET /orders/pharmacy/queue`. Work that order through the [order flow](#orders-apiorders)
+> instead (accept → preparing → ready → picked_up). Marking the order `picked_up` dispenses the
+> prescription for you: same audit record, QR code switched off, medications activated.
+> The patient gets a notification at every step.
+>
+> Dispensing directly bypasses the order. The patient gets only one "medication dispensed"
+> notification, never "accepted" or "ready for pickup", and the order stays `pending` in both apps.
+> Keep this endpoint for prescriptions with no order.
+
 ### Request & Response Examples
 
 #### GET `/prescriptions/pharmacy/claimed`
@@ -489,16 +500,77 @@ Switched off for now. Every pharmacy is on Basic, and an admin changes a pharmac
 
 ## Orders (`/api/orders`)
 
+Claiming a prescription creates an order automatically (status `pending`, payment `cash` unless the
+patient chose `medical_aid`). **This is the flow a pharmacy uses to fill a claimed prescription.**
+Each status change notifies the patient (inbox + push) and emits a realtime `order:updated` event.
+
 | Method | Endpoint | Auth | Description |
 |--------|----------|------|-------------|
-| GET | `/orders/pharmacy/queue` | Pharmacy | Get incoming order queue |
-| PATCH | `/orders/:id/accept` | Pharmacy | Accept an order |
-| PATCH | `/orders/:id/reject` | Pharmacy | Reject an order |
-| PATCH | `/orders/:id/status` | Pharmacy | Update order status |
-| POST | `/orders/:id/claim` | Pharmacy | Record a prescription claim on an order |
-| GET | `/orders/:id` | Pharmacy/Patient | Get order details |
+| GET | `/orders/pharmacy/queue` | Pharmacy | Incoming order queue (`?status=&search=&limit=&offset=`) |
+| GET | `/orders/meta/statuses` | Any | Statuses and the allowed-transitions map (to build tabs and buttons) |
+| GET | `/orders/:id` | Pharmacy/Patient | Order details with status history |
+| PATCH | `/orders/:id/accept` | Pharmacy | Quote and accept (`pending` → `accepted`) |
+| PATCH | `/orders/:id/reject` | Pharmacy | Decline (`pending`/`accepted` → `rejected`) |
+| PATCH | `/orders/:id/status` | Pharmacy | Move to the next status (see below) |
+| POST | `/orders/:id/claim` | Pharmacy | Record the medical-aid claim outcome (medical-aid orders only) |
+| GET | `/orders/:id/dispense-suggestions` | Pharmacy | Inventory matches for each prescribed item |
+| POST | `/orders/:id/dispense-items` | Pharmacy | Deduct stock for the items handed out (does not change status) |
+| GET | `/orders/:id/dispensed` | Pharmacy | What has been deducted from stock for this order |
+
+### The order flow and what the patient is told
+
+**Cash:**
+
+| Step | Call | Order status | Patient notification |
+|------|------|--------------|----------------------|
+| Patient claims prescription | (patient app) | `pending` | Order placed |
+| 1. Accept | `PATCH /orders/:id/accept` | `accepted` | Pharmacy accepted your order |
+| 2. Start preparing | `PATCH /orders/:id/status` `{"status":"preparing"}` | `preparing` | Pharmacy is preparing your order |
+| 3. (optional) Deduct stock | `POST /orders/:id/dispense-items` | unchanged | none |
+| 4. Ready | `PATCH /orders/:id/status` `{"status":"ready"}` | `ready` | Your order is ready for pickup |
+| 5. Handed over | `PATCH /orders/:id/status` `{"status":"picked_up"}` | `picked_up` | Order completed |
+
+Step 5 also marks the prescription **dispensed**: audit record, QR code switched off, the patient's
+medication schedule activated, and the prescribing doctor notified. Do **not** also call
+`POST /prescriptions/:id/dispense`.
+
+**Medical aid:** after step 1, record the claim with `POST /orders/:id/claim`. This moves the order to
+`awaiting_claim` and then to `claim_approved` or `claim_rejected`. The patient is notified at each
+step. Then carry on from step 2. A medical-aid order cannot go to `preparing` without a claim decision.
+
+**Declining:** `PATCH /orders/:id/reject` with a `reason`. The patient is told the pharmacy could not
+fulfil the order, with the reason.
+
+Allowed transitions (anything else returns `409` with `code: "INVALID_TRANSITION"`):
+
+```
+pending         -> accepted | rejected | cancelled
+accepted        -> awaiting_claim | preparing | rejected | cancelled
+awaiting_claim  -> claim_approved | claim_rejected | cancelled
+claim_approved  -> preparing | cancelled
+claim_rejected  -> preparing | cancelled
+preparing       -> ready | cancelled
+ready           -> picked_up | cancelled
+```
+
+`cancelled` is set by the patient or an admin, never by the pharmacy. `dispensed` is **not** an
+order status.
 
 ### Request & Response Examples
+
+All order mutations return the same shape: the updated order and the history row just written.
+
+```json
+{
+  "success": true,
+  "data": {
+    "order": { "id": 20, "prescription_id": 48, "patient_id": 29, "pharmacy_id": 17,
+               "status": "accepted", "payment_type": "cash", "total_amount": "120.00", "...": "..." },
+    "history": { "order_id": 20, "from_status": "pending", "to_status": "accepted",
+                 "actor_type": "pharmacy", "actor_id": 17, "notes": null }
+  }
+}
+```
 
 #### GET `/orders/pharmacy/queue`
 **Response (200 OK):**
@@ -506,23 +578,8 @@ Switched off for now. Every pharmacy is on Basic, and an admin changes a pharmac
 {
   "success": true,
   "data": {
-    "queue": [
-      {
-        "orderId": "ord_111222",
-        "patientName": "Alice Johnson",
-        "prescriptionId": "rx_555666",
-        "status": "pending",
-        "receivedAt": "2026-08-05T14:00:00Z",
-        "medicines": [
-          {
-            "name": "Aspirin 300mg",
-            "quantity": 100,
-            "daysSupply": 100
-          }
-        ]
-      }
-    ],
-    "totalPending": 1
+    "orders": [ { "id": 20, "prescription_id": 48, "status": "pending", "...": "..." } ],
+    "pagination": { "limit": 50, "offset": 0, "returned": 1, "total": 1 }
   }
 }
 ```
@@ -533,21 +590,19 @@ Switched off for now. Every pharmacy is on Basic, and an admin changes a pharmac
 **Request Body:**
 ```json
 {
-  "orderId": "ord_111222"
+  "total_amount": 120.00,
+  "patient_responsibility": 0,
+  "notes": "In stock"
 }
 ```
+`total_amount` is required. `patient_responsibility` and `notes` are optional.
 
-**Response (200 OK):**
+---
+
+#### PATCH `/orders/:id/reject`
+**Request Body:**
 ```json
-{
-  "success": true,
-  "message": "Order accepted",
-  "data": {
-    "orderId": "ord_111222",
-    "status": "accepted",
-    "acceptedAt": "2026-08-05T14:15:00Z"
-  }
-}
+{ "reason": "Out of stock" }
 ```
 
 ---
@@ -555,25 +610,9 @@ Switched off for now. Every pharmacy is on Basic, and an admin changes a pharmac
 #### PATCH `/orders/:id/status`
 **Request Body:**
 ```json
-{
-  "orderId": "ord_111222",
-  "status": "dispensed",
-  "notes": "Order ready for pickup"
-}
+{ "status": "ready", "notes": "Packed at counter 2" }
 ```
-
-**Response (200 OK):**
-```json
-{
-  "success": true,
-  "message": "Order status updated",
-  "data": {
-    "orderId": "ord_111222",
-    "status": "dispensed",
-    "updatedAt": "2026-08-05T14:45:00Z"
-  }
-}
-```
+`status` is one of `awaiting_claim`, `preparing`, `ready`, `picked_up`.
 
 ---
 
@@ -581,26 +620,21 @@ Switched off for now. Every pharmacy is on Basic, and an admin changes a pharmac
 **Request Body:**
 ```json
 {
-  "orderId": "ord_111222",
-  "prescriptionId": "rx_555666",
-  "claimAmount": 45.99
+  "claim_number": "DH-123456",
+  "amount_claimed": 120.00,
+  "amount_paid": 100.00,
+  "status": "partial",
+  "rejection_reason": null,
+  "notes": "Submitted via Discovery portal"
 }
 ```
+`status` is one of `approved`, `rejected`, `partial`, `paid`. `rejected` moves the order to
+`claim_rejected`, and anything else moves it to `claim_approved`. The unpaid gap
+(`amount_claimed - amount_paid`) becomes the patient's responsibility. The response also includes
+the `claim` row.
 
-**Response (200 OK):**
-```json
-{
-  "success": true,
-  "message": "Prescription claim recorded",
-  "data": {
-    "orderId": "ord_111222",
-    "claimId": "claim_777888",
-    "status": "claimed",
-    "claimAmount": 45.99,
-    "claimedAt": "2026-08-05T14:50:00Z"
-  }
-}
-```
+**Errors:** `400` bad body · `404` not your order · `409` transition not allowed
+(`code`: `INVALID_TRANSITION`, `CLAIM_REQUIRED`, `INVALID_PATH`, `REJECT_NOT_ALLOWED`).
 
 ---
 
