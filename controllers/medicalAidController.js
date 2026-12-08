@@ -143,6 +143,41 @@ async function updateScheme(req, res) {
   }
 }
 
+/**
+ * DELETE /api/profile/medical-aid
+ * Removes the scheme and its card images: the patient no longer has this
+ * cover, or added it by mistake. Claims already made stay on record.
+ */
+async function removeScheme(req, res) {
+  try {
+    const patientId = req.user.id;
+    const patientEmail = req.user.email;
+    const result = await query(
+      'DELETE FROM medical_aid_schemes WHERE patient_id = $1 RETURNING card_front_path, card_back_path',
+      [patientId]
+    );
+    if (!result.rows.length) {
+      return res.status(404).json({ success: false, message: 'No medical aid on file' });
+    }
+
+    for (const key of [result.rows[0].card_front_path, result.rows[0].card_back_path]) {
+      if (!key) continue;
+      try {
+        await storage.remove(key);
+      } catch (e) {
+        // The scheme is gone either way; a stray image is only tidying.
+        console.warn('Medical aid card not removed:', e.message);
+      }
+    }
+
+    await AuditLog.logSecurityEvent(req, patientId, 'patient', patientEmail, 'medical_aid_removed', 'success');
+    res.json({ success: true, message: 'Medical aid removed' });
+  } catch (error) {
+    console.error('removeScheme error:', error);
+    res.status(500).json({ success: false, message: 'Failed to remove medical aid' });
+  }
+}
+
 // CARD UPLOAD
 
 /** PUT /api/profile/medical-aid/card
@@ -543,6 +578,7 @@ async function uploadInvoiceDocument(req, res) {
 module.exports = {
   getScheme,
   updateScheme,
+  removeScheme,
   uploadCard,
   getCardSignedUrl,
   listClaims,

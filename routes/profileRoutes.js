@@ -7,6 +7,7 @@ const ProfileController = require('../controllers/profileController');
 const ProfileSecurityController = require('../controllers/profileSecurityController');
 const AccountProtectionController = require('../controllers/accountProtectionController');
 const LinkedServicesController = require('../controllers/linkedServicesController');
+const PaymentMethodsController = require('../controllers/paymentMethodsController');
 const MedicalAidController = require('../controllers/medicalAidController');
 const SupportController = require('../controllers/supportController');
 const UserController = require('../controllers/userController');
@@ -101,7 +102,7 @@ router.get('/security/audit-log/export',        authMiddleware, requireRole('pat
 // Connected doctors
 router.get('/linked-services/doctors',                       authMiddleware, requireRole('patient'), LinkedServicesController.listConnectedDoctors);
 router.post('/linked-services/doctors',                      authMiddleware, requireRole('patient'), LinkedServicesController.linkDoctor);
-router.delete('/linked-services/doctors/:connectionId',      authMiddleware, requireRole('patient'), LinkedServicesController.unlinkDoctor);
+router.delete('/linked-services/doctors/:doctorId',          authMiddleware, requireRole('patient'), LinkedServicesController.unlinkDoctor);
 
 // Connected pharmacies
 router.get('/linked-services/pharmacies',                    authMiddleware, requireRole('patient'), LinkedServicesController.listConnectedPharmacies);
@@ -116,10 +117,17 @@ router.delete('/linked-services/dependents/:id',             authMiddleware, req
 
 // ===== Sprint 6 — Medical aid =====
 // Signed-file download — NO auth, token validates ownership
+// Billing & Payments: saved cards, kept by Stripe
+router.get('/payment-methods',                               authMiddleware, requireRole('patient'), PaymentMethodsController.listCards);
+router.post('/payment-methods/setup',                        authMiddleware, requireRole('patient'), PaymentMethodsController.startAddCard);
+router.put('/payment-methods/:id/default',                   authMiddleware, requireRole('patient'), PaymentMethodsController.setDefaultCard);
+router.delete('/payment-methods/:id',                        authMiddleware, requireRole('patient'), PaymentMethodsController.removeCard);
+
 router.get('/medical-aid/files/download',                    MedicalAidController.downloadFile);
 
 router.get('/medical-aid',                                   authMiddleware, requireRole('patient'), MedicalAidController.getScheme);
 router.put('/medical-aid',                                   authMiddleware, requireRole('patient'), MedicalAidController.updateScheme);
+router.delete('/medical-aid',                                authMiddleware, requireRole('patient'), MedicalAidController.removeScheme);
 router.put('/medical-aid/card',                              authMiddleware, requireRole('patient'),
   medicalAidCardUpload.fields([{ name: 'front', maxCount: 1 }, { name: 'back', maxCount: 1 }]),
   MedicalAidController.uploadCard);
