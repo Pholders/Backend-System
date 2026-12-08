@@ -18,6 +18,7 @@ const Notification = require('../models/Notification');
 const NotificationPreferences = require('../models/NotificationPreferences');
 const DeviceToken = require('../models/DeviceToken');
 const pushService = require('./pushService');
+const quietHours = require('./quietHours');
 
 /**
  * @param {object} args
@@ -27,9 +28,10 @@ const pushService = require('./pushService');
  * @param {string} args.body
  * @param {string} [args.subType]  e.g. 'refill' to gate against refill_reminders
  * @param {object} [args.data]     optional structured data attached to the push
+ * @param {boolean} [args.urgent]  push even during the patient's quiet hours
  * @returns {Promise<{ delivered: boolean, reason?: string, notification?: object, push?: object[] }>}
  */
-async function sendToPatient({ patientId, type, title, body, subType = null, data = null }) {
+async function sendToPatient({ patientId, type, title, body, subType = null, data = null, urgent = false }) {
   if (!patientId) throw new Error('patientId required');
   if (!Notification.VALID_TYPES.includes(type)) {
     throw new Error(`Invalid notification type: ${type}`);
@@ -37,8 +39,9 @@ async function sendToPatient({ patientId, type, title, body, subType = null, dat
   if (!title || !body) throw new Error('title and body are required');
 
   // 1. Preferences gate.
-  const enabled = await NotificationPreferences.isEnabled(patientId, type, subType);
-  if (!enabled) {
+  const column = NotificationPreferences.resolvePrefColumn(type, subType);
+  const prefs = column ? await NotificationPreferences.get(patientId) : null;
+  if (!prefs || !prefs[column]) {
     return { delivered: false, reason: 'preference_disabled' };
   }
 
@@ -51,8 +54,15 @@ async function sendToPatient({ patientId, type, title, body, subType = null, dat
     data,
   });
 
-  // 3. Push to devices (best-effort).
-  const tokens = await DeviceToken.listForPatient(patientId);
+  // 3. An email copy for the types the patient chose (best-effort).
+  if (Array.isArray(prefs.email_types) && prefs.email_types.includes(type)) {
+    emailCopy(patientId, title, body)
+      .catch((err) => console.error('Notification email failed (non-blocking):', err.message));
+  }
+
+  // 4. Push to devices (best-effort), unless it's the patient's quiet hours.
+  const silenced = quietHours.shouldSilence(prefs, { type, subType, urgent });
+  const tokens = silenced ? [] : await DeviceToken.listForPatient(patientId);
   let pushResults = [];
   if (tokens.length > 0) {
     pushResults = await pushService.sendToTokens(
@@ -72,7 +82,28 @@ async function sendToPatient({ patientId, type, title, body, subType = null, dat
     );
   }
 
-  return { delivered: true, notification, push: pushResults };
+  return { delivered: true, notification, push: pushResults, silenced };
+}
+
+/** The notification as a plain email to the patient. */
+async function emailCopy(patientId, title, body) {
+  // Required here: these load the database and mail transport, which the
+  // sender doesn't need otherwise.
+  // eslint-disable-next-line global-require
+  const User = require('../models/User');
+  // eslint-disable-next-line global-require
+  const emailService = require('./emailService');
+  const patient = await User.findById(patientId);
+  if (!patient || !patient.email) return;
+  const escape = (value) => String(value)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  await emailService.sendEmail({
+    to: patient.email,
+    subject: title,
+    text: `${body}\n\nOpen the Pholders app for details.\n\nYou get these emails because you turned them on in App Settings.`,
+    html: `<p>${escape(body)}</p><p>Open the Pholders app for details.</p>`
+      + '<p style="color:#888;font-size:12px">You get these emails because you turned them on in App Settings.</p>',
+  });
 }
 
 module.exports = {

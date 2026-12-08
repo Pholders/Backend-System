@@ -28,7 +28,13 @@ const DEFAULTS = {
   health_monitoring_alerts: true,
   order_updates: true,
   reminder_time_window: 30,
+  quiet_hours_enabled: false,
+  quiet_hours_start: '22:00',
+  quiet_hours_end: '07:00',
+  email_types: [],
 };
+
+const NOTIFICATION_TYPES = ['medication', 'prescription', 'appointment', 'message', 'order'];
 
 class NotificationPreferences {
   static get TYPE_TO_PREF_COLUMN() {
@@ -116,6 +122,30 @@ class NotificationPreferences {
         values.push(Boolean(prefs[col]));
         sets.push(`${col} = $${values.length}`);
       }
+    }
+
+    if (prefs.quiet_hours_enabled !== undefined) {
+      values.push(Boolean(prefs.quiet_hours_enabled));
+      sets.push(`quiet_hours_enabled = $${values.length}`);
+    }
+
+    for (const col of ['quiet_hours_start', 'quiet_hours_end']) {
+      if (prefs[col] === undefined) continue;
+      if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(String(prefs[col]))) {
+        throw new Error(`${col} must be a time like 22:00`);
+      }
+      values.push(prefs[col]);
+      sets.push(`${col} = $${values.length}`);
+    }
+
+    // The notification types also sent by email, e.g. ['appointment']
+    if (prefs.email_types !== undefined) {
+      if (!Array.isArray(prefs.email_types)
+        || prefs.email_types.some((t) => !NOTIFICATION_TYPES.includes(t))) {
+        throw new Error(`email_types must be a list of: ${NOTIFICATION_TYPES.join(', ')}`);
+      }
+      values.push([...new Set(prefs.email_types)]);
+      sets.push(`email_types = $${values.length}`);
     }
 
     if (prefs.reminder_time_window !== undefined) {

@@ -8,6 +8,7 @@ const PHRAccess = require('../models/PHRAccess');
 const { validateVitals, computeBmi, VITAL_KINDS } = require('../services/vitalsService');
 const { describeAccess } = require('../services/phrAccessService');
 const Doctor = require('../models/Doctor');
+const PatientSettings = require('../models/PatientSettings');
 const notificationService = require('../services/notificationService');
 const FileUploadService = require('../services/fileUploadService');
 
@@ -739,6 +740,30 @@ exports.requestAccess = async (req, res) => {
 
     const doctor = await Doctor.findById(doctorId).catch(() => null);
     const name = doctor ? `Dr. ${doctor.first_name} ${doctor.last_name}` : 'A doctor';
+
+    // App Settings > Privacy: "Share my record with my doctors". Only for a
+    // doctor never answered before: one the patient declined or removed is
+    // still asked.
+    // A failed lookup asks, as before: never share on an error.
+    const autoShare = current.status === 'none'
+      && await PatientSettings.autoSharesRecords(patientId).catch(() => false);
+    if (autoShare) {
+      await PHRAccess.approveAccessRequest(request.id);
+      notificationService.sendToPatient({
+        patientId,
+        type: 'message',
+        title: 'A doctor can now see your health record',
+        body: `${name} can see your health record because you share it with your doctors. `
+          + 'You can remove their access in Medical Files, or change this in App Settings.',
+        data: { kind: 'phr_access_auto_shared', requestId: request.id },
+      }).catch((err) => console.error('Notification error (non-blocking):', err.message));
+      const grant = await PHRAccess.getActiveGrant(patientId, doctorId);
+      return res.status(201).json({
+        success: true,
+        message: 'The patient shares their record with their doctors, so you have access',
+        data: describeAccess(grant, null),
+      });
+    }
     notificationService.sendToPatient({
       patientId,
       type: 'message',

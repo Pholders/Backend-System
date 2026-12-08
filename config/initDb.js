@@ -31,6 +31,7 @@ const { runMigration: createMedicationDosesTable } = require('./createMedication
 const { runMigration: addAppointmentDayBeforeReminder } = require('./addAppointmentDayBeforeReminder');
 const { runMigration: addMedicationRefillReminder } = require('./addMedicationRefillReminder');
 const { runMigration: addNoShowDeposits } = require('./addNoShowDeposits');
+const { runMigration: addPatientAppSettings } = require('./addPatientAppSettings');
 const addFirebaseAuthSupport = require('./addFirebaseAuthSupport');
 const { runMigration: fixAppointmentReminderHistory } = require('./fixAppointmentReminderHistory');
 const { runMigration: createMedicalHistoryTables } = require('./createMedicalHistoryTables');
@@ -197,6 +198,9 @@ const initializeDatabase = async () => {
     // In-app reminders. Runs after patients and appointments exist, since it
     // references both.
     await createInAppNotifications();
+
+    // App Settings: units, privacy, quiet hours (models/PatientSettings.js)
+    await addPatientAppSettings();
 
     // prescription_qr_access, which every prescription QR link depends on.
     // The migration existed and was never registered here, so the table was

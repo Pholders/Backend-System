@@ -10,6 +10,7 @@ const LinkedServicesController = require('../controllers/linkedServicesControlle
 const MedicalAidController = require('../controllers/medicalAidController');
 const SupportController = require('../controllers/supportController');
 const UserController = require('../controllers/userController');
+const AppSettingsController = require('../controllers/appSettingsController');
 
 /**
  * Profile Routes — mounted at /api/profile in server.js
@@ -62,6 +63,10 @@ const medicalAidDocumentUpload = multer({
 router.get('/email/verify', ProfileController.verifyEmailChange);
 
 router.get('/',          authMiddleware, requireRole('patient'), ProfileController.getProfile);
+
+// App Settings: units, time format, text size, privacy, preferences, quiet hours
+router.get('/app-settings', authMiddleware, requireRole('patient'), AppSettingsController.get);
+router.put('/app-settings', authMiddleware, requireRole('patient'), AppSettingsController.update);
 router.put('/personal',  authMiddleware, requireRole('patient'), ProfileController.updatePersonal);
 router.put('/account',   authMiddleware, requireRole('patient'), ProfileController.updateAccount);
 // Public: avatar URLs are embedded in pages, so this is unauthenticated.
