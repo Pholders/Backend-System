@@ -551,7 +551,10 @@ class Appointment {
       const availability = {};
 
       for (const period of timePeriods) {
-        const allSlots = this.getTimeSlots(period);
+        // The doctor's own hours for this weekday. Without the doctor and the
+        // date this was the 09:00-17:00 default for everyone, so slots outside
+        // it were never shown to patients even though they could be booked.
+        const allSlots = this.getTimeSlots(period, doctor, appointment_date);
         const availableSlots = await this.getAvailableSlots(doctor_id, appointment_date, period);
         
         availability[period] = {
