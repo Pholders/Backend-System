@@ -131,7 +131,9 @@ async function freezeAccount(req, res) {
       userAgent: req.headers['user-agent']
     });
 
-    const base = process.env.FRONTEND_URL || `${req.protocol}://${req.get('host')}`;
+    // The link opens this API, so it must be the API's address: FRONTEND_URL
+    // is the website and has no /api/profile route.
+    const base = (process.env.BACKEND_URL || `${req.protocol}://${req.get('host')}`).replace(/\/+$/, '');
     const unfreezeLink = `${base}/api/profile/security/unfreeze?token=${token}`;
 
     try {
@@ -161,6 +163,23 @@ async function freezeAccount(req, res) {
  * Task 15 (unfreeze) — Consume the link and unfreeze the account.
  *  NO auth required (account is frozen so the user cannot log in).
  */
+/** A plain page for the unfreeze link, opened in a browser from email. */
+function unfreezePage(res, status, title, message) {
+  const escape = (v) => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return res.status(status).type('html').send(`<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${escape(title)} · Pholders</title>
+<style>body{font-family:system-ui,sans-serif;background:#EAF5F5;margin:0;display:flex;min-height:100vh;align-items:center;justify-content:center}
+main{background:#fff;border-radius:20px;padding:32px;max-width:420px;margin:16px;box-shadow:0 4px 20px rgba(0,0,0,.06)}
+h1{color:#16383C;font-size:22px;margin:0 0 12px}p{color:#4A6467;line-height:1.5;margin:0}</style></head>
+<body><main><h1>${escape(title)}</h1><p>${escape(message)}</p></main></body></html>`);
+}
+
+/** HTML for a browser (the email link), JSON for API callers. */
+function wantsHtml(req) {
+  return (req.headers.accept || '').includes('text/html');
+}
+
 async function unfreezeAccount(req, res) {
   try {
     const { token } = req.query;
@@ -170,6 +189,10 @@ async function unfreezeAccount(req, res) {
 
     const actionToken = await ActionToken.findValid(token, 'account_unfreeze');
     if (!actionToken) {
+      if (wantsHtml(req)) {
+        return unfreezePage(res, 400, 'This link has expired',
+          'This unfreeze link was already used or has expired. If your account is still frozen, please contact support@pholders.com.');
+      }
       return res.status(400).json({
         success: false,
         message: 'Invalid or expired unfreeze token'
@@ -194,6 +217,10 @@ async function unfreezeAccount(req, res) {
     await invalidateUserCache(userId, patient.email);
     await AuditLog.logSecurityEvent(req, userId, 'patient', patient.email, 'account_unfrozen', 'success');
 
+    if (wantsHtml(req)) {
+      return unfreezePage(res, 200, 'Your account is unfrozen',
+        'You can sign in to the Pholders app again. If you did not freeze your account, please change your password after signing in.');
+    }
     res.json({
       success: true,
       message: 'Account unfrozen. You can now log in again.'

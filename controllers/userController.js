@@ -1,4 +1,5 @@
 const bcrypt = require('bcrypt');
+const LoginTwoFactor = require('../services/loginTwoFactor');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const User = require('../models/User');
@@ -340,7 +341,21 @@ class UserController {
         });
       }
 
-      // ✅ Password verified - Return tokens directly (no OTP on login)
+      // Two-step sign-in on: no tokens until the code is right
+      // (services/loginTwoFactor.js, POST /users/login/2fa).
+      if (user.two_fa_enabled === true) {
+        const challenge = await LoginTwoFactor.start(req, user);
+        await AuditLog.logSecurityEvent(req, user.id, 'patient', email, 'login_2fa_challenge', 'success', `method=${challenge.method}`);
+        return res.status(200).json({
+          success: true,
+          message: challenge.method === 'email'
+            ? `Enter the code we emailed to ${challenge.sent_to}.`
+            : 'Enter the code from your authenticator app.',
+          data: challenge
+        });
+      }
+
+      // ✅ Password verified - Return tokens directly
       const loginData = await UserController.issuePatientLogin(req, user);
 
       // Log successful login
@@ -359,6 +374,51 @@ class UserController {
         message: 'Error logging in',
         error: error.message
       });
+    }
+  }
+
+  /**
+   * POST /users/login/2fa  { challenge_token, code }
+   * The second step of a password sign-in with two-step sign-in on.
+   * Signs in like /login once the code is right.
+   */
+  static async loginTwoFactor(req, res) {
+    try {
+      const { challenge_token: challengeToken, code } = req.body || {};
+      const result = await LoginTwoFactor.verify(challengeToken, code);
+      if (!result.ok) {
+        await AuditLog.logSecurityEvent(req, null, 'patient', null, 'login_2fa', 'failed', result.reason);
+        return res.status(result.reason === 'invalid' ? 401 : 400).json({
+          success: false,
+          code: `TWO_FA_${result.reason.toUpperCase()}`,
+          message: result.message
+        });
+      }
+
+      const { user } = result;
+      const loginData = await UserController.issuePatientLogin(req, user);
+      await AuditLog.logSecurityEvent(req, user.id, 'patient', user.email, 'login', 'success', 'two-step');
+      res.status(200).json({ success: true, message: 'Login successful', data: loginData });
+    } catch (error) {
+      console.error('Two-step sign-in error:', error);
+      res.status(500).json({ success: false, message: 'Error signing in' });
+    }
+  }
+
+  /**
+   * POST /users/login/2fa/resend  { challenge_token }
+   * Emails another sign-in code for an email challenge.
+   */
+  static async resendLoginTwoFactor(req, res) {
+    try {
+      const result = await LoginTwoFactor.resend((req.body || {}).challenge_token);
+      if (!result.ok) {
+        return res.status(400).json({ success: false, message: result.message });
+      }
+      res.json({ success: true, message: `We sent a new code to ${result.sent_to}.`, data: { sent_to: result.sent_to } });
+    } catch (error) {
+      console.error('Resend sign-in code error:', error);
+      res.status(500).json({ success: false, message: "We couldn't send a new code. Please try again." });
     }
   }
 

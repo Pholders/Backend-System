@@ -104,6 +104,10 @@ router.post('/signup', preventAuthenticated, UserController.signup);
  */
 router.post('/login', preventAuthenticated, UserController.login);
 
+// The code step of a password sign-in with two-step sign-in on
+router.post('/login/2fa', preventAuthenticated, UserController.loginTwoFactor);
+router.post('/login/2fa/resend', preventAuthenticated, UserController.resendLoginTwoFactor);
+
 /**
  * @swagger
  * /api/users/verify-otp:

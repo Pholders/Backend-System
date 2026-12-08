@@ -111,6 +111,22 @@ class ActionToken {
   }
 
   /**
+   * Counts a wrong answer against a token (payload.attempts) and returns
+   * the new count, e.g. for the sign-in code limit.
+   */
+  static async recordAttempt(id) {
+    const result = await query(
+      `UPDATE action_tokens
+       SET payload = jsonb_set(COALESCE(payload, '{}'::jsonb), '{attempts}',
+             to_jsonb(COALESCE((payload->>'attempts')::int, 0) + 1))
+       WHERE id = $1
+       RETURNING (payload->>'attempts')::int AS attempts`,
+      [id]
+    );
+    return result.rows[0]?.attempts || 0;
+  }
+
+  /**
    * Invalidate all outstanding tokens of a given purpose for a user.
    * Useful when issuing a new one (e.g. user requests another email change).
    */
