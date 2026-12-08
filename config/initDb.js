@@ -32,6 +32,7 @@ const { runMigration: addAppointmentDayBeforeReminder } = require('./addAppointm
 const { runMigration: addMedicationRefillReminder } = require('./addMedicationRefillReminder');
 const { runMigration: addNoShowDeposits } = require('./addNoShowDeposits');
 const { runMigration: addPatientAppSettings } = require('./addPatientAppSettings');
+const { runMigration: addStripeCustomers } = require('./addStripeCustomers');
 const addFirebaseAuthSupport = require('./addFirebaseAuthSupport');
 const { runMigration: fixAppointmentReminderHistory } = require('./fixAppointmentReminderHistory');
 const { runMigration: createMedicalHistoryTables } = require('./createMedicalHistoryTables');
@@ -201,6 +202,9 @@ const initializeDatabase = async () => {
 
     // App Settings: units, privacy, quiet hours (models/PatientSettings.js)
     await addPatientAppSettings();
+
+    // Saved cards: the patient's Stripe customer (services/savedCards.js)
+    await addStripeCustomers();
 
     // prescription_qr_access, which every prescription QR link depends on.
     // The migration existed and was never registered here, so the table was

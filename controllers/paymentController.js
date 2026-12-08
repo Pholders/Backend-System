@@ -4,6 +4,7 @@ const Doctor = require('../models/Doctor');
 const AuditLog = require('../models/AuditLog');
 const notificationService = require('../services/notificationService');
 const doctorNotifications = require('../services/doctorNotifications');
+const SavedCards = require('../services/savedCards');
 const StripeService = require('../services/stripeService');
 const noShowPolicy = require('../services/noShowPolicy');
 const stripe = require('stripe')(process.env.STRIPE_SECRET_KEY || '');
@@ -165,12 +166,17 @@ class PaymentController {
 
         // A card payment, or the card deposit on a cash booking
         let stripeIntent = null;
+        let checkout = null;
         if (paymentMethod === 'stripe' || depositAmount !== null) {
           const chargeNow = depositAmount !== null ? depositAmount : consultationFee;
+          // The patient's Stripe customer, so the payment sheet offers their
+          // saved cards. Without it they type a card, as before.
+          checkout = await SavedCards.checkoutCustomer(patientId);
           try {
             stripeIntent = await stripe.paymentIntents.create({
               amount: Math.round(chargeNow * 100), // Convert to cents
               currency: 'zar',
+              ...(checkout ? { customer: checkout.customerId } : {}),
               metadata: {
                 appointmentId: appointment.id,
                 patientId: patientId,
@@ -214,7 +220,8 @@ class PaymentController {
           data: PaymentController._initPaymentData(payment, {
             status: 'pending',
             clientSecret: stripeIntent ? stripeIntent.client_secret : null,
-            resumed: false
+            resumed: false,
+            checkout: stripeIntent ? checkout : null
           })
         });
       }
@@ -298,7 +305,7 @@ class PaymentController {
   /**
    * Response body for POST /payments/initialize
    */
-  static _initPaymentData(payment, { status, clientSecret = null, resumed, stripeStatus = null }) {
+  static _initPaymentData(payment, { status, clientSecret = null, resumed, stripeStatus = null, checkout = null }) {
     const deposit = Payment.hasDeposit(payment) ? Number(payment.deposit_amount) : null;
     return {
       paymentId: payment.id,
@@ -316,7 +323,10 @@ class PaymentController {
       stripeClientSecret: clientSecret,
       stripePaymentIntentId: Payment.stripeIntentIdOf(payment),
       stripeStatus,
-      stripePublicKey: process.env.STRIPE_PUBLIC_KEY || null
+      stripePublicKey: process.env.STRIPE_PUBLIC_KEY || null,
+      // For the payment sheet to offer saved cards; null on a resumed payment
+      stripeCustomerId: checkout?.customerId || null,
+      stripeEphemeralKey: checkout?.ephemeralKey || null
     };
   }
 
@@ -780,10 +790,15 @@ class PaymentController {
             doctorName: `${p.doctor_first_name} ${p.doctor_last_name}`,
             specialization: p.specialization,
             appointmentDate: p.appointment_date,
+            timeSlot: p.time_slot,
             amount: p.amount,
             paymentMethod: p.payment_method,
             paymentStatus: p.payment_status,
-            createdAt: p.created_at
+            depositAmount: p.deposit_amount != null ? Number(p.deposit_amount) : null,
+            depositStatus: p.deposit_status || null,
+            medicalAidProvider: p.medical_aid_provider || null,
+            createdAt: p.created_at,
+            updatedAt: p.updated_at
           })),
           pagination: {
             limit,
@@ -1052,31 +1067,13 @@ class PaymentController {
    */
   static async getStripePaymentMethods(req, res) {
     try {
-      const patientId = req.user.id;
-      
-      // Get patient info to find Stripe customer ID
-      const patient = await Appointment.findPatient(patientId);
-      if (!patient || !patient.stripe_customer_id) {
-        return res.status(200).json({
-          success: true,
-          message: 'No saved payment methods',
-          data: {
-            paymentMethods: [],
-            message: 'No saved payment methods. Add one during checkout.'
-          }
-        });
-      }
-
-      const StripeService = require('../services/stripeService');
-      const paymentMethods = await StripeService.getPaymentMethods(patient.stripe_customer_id);
-
+      // Was Appointment.findPatient, which doesn't exist, so this always
+      // failed. Same cards as Profile > Payment Methods.
+      const paymentMethods = await SavedCards.list(req.user.id);
       res.status(200).json({
         success: true,
-        message: 'Payment methods retrieved',
-        data: {
-          count: paymentMethods.length,
-          paymentMethods
-        }
+        message: paymentMethods.length ? 'Payment methods retrieved' : 'No saved payment methods',
+        data: { count: paymentMethods.length, paymentMethods }
       });
     } catch (error) {
       console.error('❌ Error fetching payment methods:', error);
@@ -1087,6 +1084,7 @@ class PaymentController {
       });
     }
   }
+
 
   /**
    * Process Stripe Webhook

@@ -1,5 +1,6 @@
 const { query } = require('../config/db');
 const AuditLog = require('../models/AuditLog');
+const PHRAccess = require('../models/PHRAccess');
 const { encrypt, decryptAndMask } = require('../utils/encryption');
 
 // -------------------------------------------------------------------
@@ -38,47 +39,97 @@ function buildPharmacyPublic(p) {
 }
 
 // ===================================================================
-// CONNECTED DOCTORS  (Tasks 17-19)
+// CONNECTED DOCTORS: who can see the patient's record
 // ===================================================================
+//
+// Agreed 28 October: booking a doctor shares the record (any appointment
+// that isn't cancelled), and so does access the patient gave (phr_access).
+// This list is exactly those doctors, so it says who can really see the
+// record. (The old connected_doctors table gave no access and is no longer
+// read.)
 
-/** GET /api/profile/linked-services/doctors */
+/**
+ * GET /api/profile/linked-services/doctors
+ * { doctors: [{ doctor_id, full_name, ..., booked, granted, last_visit,
+ *   next_visit, granted_at, expires_at, last_viewed_at, can_remove }],
+ *   requests: [pending access requests] }
+ */
 async function listConnectedDoctors(req, res) {
   try {
     const patientId = req.user.id;
     const result = await query(
-      `SELECT cd.id AS connection_id, cd.status, cd.note,
-              cd.linked_at, cd.created_at,
-              d.*
-         FROM connected_doctors cd
-         JOIN doctors d ON d.id = cd.doctor_id
-        WHERE cd.patient_id = $1 AND cd.status != 'removed'
-        ORDER BY cd.linked_at DESC`,
+      `WITH booked AS (
+         SELECT doctor_id,
+                MAX(appointment_date) FILTER (WHERE appointment_date <= CURRENT_DATE) AS last_visit,
+                MIN(appointment_date) FILTER (WHERE appointment_date > CURRENT_DATE)  AS next_visit
+           FROM appointments
+          WHERE patient_id = $1 AND status <> 'cancelled'
+          GROUP BY doctor_id
+       ), granted AS (
+         SELECT doctor_id, granted_at, expires_at
+           FROM phr_access
+          WHERE patient_id = $1 AND revoked_at IS NULL
+            AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)
+       ), viewed AS (
+         SELECT doctor_id, MAX(accessed_at) AS last_viewed_at
+           FROM phr_access_logs
+          WHERE patient_id = $1
+          GROUP BY doctor_id
+       )
+       SELECT d.*,
+              (b.doctor_id IS NOT NULL) AS booked, b.last_visit, b.next_visit,
+              (g.doctor_id IS NOT NULL) AS granted, g.granted_at, g.expires_at,
+              v.last_viewed_at
+         FROM doctors d
+         LEFT JOIN booked  b ON b.doctor_id = d.id
+         LEFT JOIN granted g ON g.doctor_id = d.id
+         LEFT JOIN viewed  v ON v.doctor_id = d.id
+        WHERE b.doctor_id IS NOT NULL OR g.doctor_id IS NOT NULL
+        ORDER BY COALESCE(b.next_visit, b.last_visit, g.granted_at::date) DESC NULLS LAST,
+                 d.last_name`,
       [patientId]
     );
 
     const doctors = result.rows.map((row) => ({
-      connection_id: row.connection_id,
-      status: row.status,
-      note: row.note,
-      linked_at: row.linked_at,
-      ...buildDoctorPublic(row)
+      ...buildDoctorPublic(row),
+      profile_image: row.profile_image || null,
+      booked: row.booked === true,
+      granted: row.granted === true,
+      last_visit: row.last_visit,
+      next_visit: row.next_visit,
+      granted_at: row.granted_at,
+      expires_at: row.expires_at,
+      last_viewed_at: row.last_viewed_at,
+      // Only access the patient gave can be taken back here; a booking
+      // shares the record for as long as it stands.
+      can_remove: row.granted === true && row.booked !== true
     }));
 
-    res.json({ success: true, doctors, total: doctors.length });
+    const requests = (await PHRAccess.getPendingRequests(patientId)).map((r) => ({
+      id: r.id,
+      doctor_id: r.doctor_id,
+      full_name: `${r.first_name || ''} ${r.last_name || ''}`.trim(),
+      specialization: r.specialization,
+      clinic_name: r.clinic_name,
+      reason: r.reason,
+      requested_at: r.requested_at
+    }));
+
+    res.json({ success: true, doctors, requests, total: doctors.length });
   } catch (error) {
     console.error('listConnectedDoctors error:', error);
-    res.status(500).json({ success: false, message: 'Failed to list connected doctors' });
+    res.status(500).json({ success: false, message: 'Failed to list your doctors' });
   }
 }
 
 /** POST /api/profile/linked-services/doctors
- *  Body: { doctor_id? , hpcsa_number?, note? }
+ *  Body: { doctor_id? , hpcsa_number? }: lets that doctor see the record.
  */
 async function linkDoctor(req, res) {
   try {
     const patientId = req.user.id;
     const patientEmail = req.user.email;
-    const { doctor_id, hpcsa_number, note } = req.body;
+    const { doctor_id, hpcsa_number } = req.body;
 
     if (!doctor_id && !hpcsa_number) {
       return res.status(400).json({
@@ -100,16 +151,7 @@ async function linkDoctor(req, res) {
       return res.status(400).json({ success: false, message: 'Doctor account is not active' });
     }
 
-    // Upsert: re-activate if previously removed
-    const upsert = await query(
-      `INSERT INTO connected_doctors (patient_id, doctor_id, note)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (patient_id, doctor_id)
-       DO UPDATE SET status = 'active', note = COALESCE(EXCLUDED.note, connected_doctors.note),
-                     linked_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-       RETURNING *`,
-      [patientId, doctor.id, note || null]
-    );
+    const grant = await PHRAccess.grantAccess(patientId, doctor.id, 'view');
 
     await AuditLog.logSecurityEvent(
       req, patientId, 'patient', patientEmail,
@@ -118,13 +160,8 @@ async function linkDoctor(req, res) {
 
     res.status(201).json({
       success: true,
-      message: 'Doctor linked successfully',
-      connection: {
-        connection_id: upsert.rows[0].id,
-        status: upsert.rows[0].status,
-        linked_at: upsert.rows[0].linked_at,
-        ...buildDoctorPublic(doctor)
-      }
+      message: 'This doctor can now see your health record',
+      doctor: { ...buildDoctorPublic(doctor), granted: true, granted_at: grant?.granted_at }
     });
   } catch (error) {
     console.error('linkDoctor error:', error);
@@ -132,34 +169,44 @@ async function linkDoctor(req, res) {
   }
 }
 
-/** DELETE /api/profile/linked-services/doctors/:connectionId */
+/**
+ * DELETE /api/profile/linked-services/doctors/:doctorId
+ * Takes back access the patient gave. A doctor they booked keeps it while
+ * the booking stands: 409 BOOKED says so.
+ */
 async function unlinkDoctor(req, res) {
   try {
     const patientId = req.user.id;
     const patientEmail = req.user.email;
-    const { connectionId } = req.params;
+    const doctorId = Number.parseInt(req.params.doctorId, 10);
+    if (!Number.isInteger(doctorId)) {
+      return res.status(400).json({ success: false, message: 'Invalid doctor id' });
+    }
 
-    const result = await query(
-      `UPDATE connected_doctors
-          SET status = 'removed', updated_at = CURRENT_TIMESTAMP
-        WHERE id = $1 AND patient_id = $2
-        RETURNING id, doctor_id`,
-      [connectionId, patientId]
-    );
+    const revoked = await PHRAccess.revokeAccess(patientId, doctorId);
+    const booked = await PHRAccess.hasAppointmentWith(patientId, doctorId);
 
-    if (!result.rows.length) {
-      return res.status(404).json({ success: false, message: 'Connection not found' });
+    if (booked) {
+      return res.status(409).json({
+        success: false,
+        code: 'BOOKED',
+        message: 'You booked this doctor, so they can see your record for '
+          + 'your care. Cancelling your bookings with them ends that.'
+      });
+    }
+    if (!revoked) {
+      return res.status(404).json({ success: false, message: 'This doctor cannot see your record' });
     }
 
     await AuditLog.logSecurityEvent(
       req, patientId, 'patient', patientEmail,
-      'doctor_unlinked', 'success', `doctor_id=${result.rows[0].doctor_id}`
+      'doctor_unlinked', 'success', `doctor_id=${doctorId}`
     );
 
-    res.json({ success: true, message: 'Doctor unlinked' });
+    res.json({ success: true, message: 'This doctor can no longer see your record' });
   } catch (error) {
     console.error('unlinkDoctor error:', error);
-    res.status(500).json({ success: false, message: 'Failed to unlink doctor' });
+    res.status(500).json({ success: false, message: 'Failed to remove doctor' });
   }
 }
 
