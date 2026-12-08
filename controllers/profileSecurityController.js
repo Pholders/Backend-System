@@ -39,7 +39,8 @@ async function getSecurity(req, res) {
     const result = await query(
       `SELECT password_changed_at, password_strength,
               face_id_enabled, fingerprint_enabled,
-              two_fa_enabled, two_fa_method
+              two_fa_enabled, two_fa_method,
+              (password_hash IS NOT NULL) AS has_password
          FROM patients WHERE id = $1`,
       [userId]
     );
@@ -57,7 +58,10 @@ async function getSecurity(req, res) {
         face_id_enabled: !!row.face_id_enabled,
         fingerprint_enabled: !!row.fingerprint_enabled,
         two_fa_enabled: !!row.two_fa_enabled,
-        two_fa_method: row.two_fa_method
+        two_fa_method: row.two_fa_method,
+        // false for a Google-only account: no password to change, and
+        // Google protects the sign-in, so two-step sign-in doesn't apply
+        has_password: !!row.has_password
       }
     });
   } catch (error) {
@@ -150,7 +154,7 @@ async function updateTwoFA(req, res) {
         });
       }
       const user = await User.findById(userId);
-      const ok = await bcrypt.compare(current_password, user.password_hash);
+      const ok = !!user?.password_hash && await bcrypt.compare(current_password, user.password_hash);
       if (!ok) {
         await AuditLog.logSecurityEvent(req, userId, 'patient', userEmail, 'twofa_disable', 'failed', 'Invalid password');
         return res.status(401).json({ success: false, message: 'Invalid password' });
@@ -170,6 +174,17 @@ async function updateTwoFA(req, res) {
     }
 
     // --- ENABLE PATH ---
+    // Two-step sign-in guards the password sign-in; a Google-only account
+    // has none, and Google protects its sign-in.
+    const owner = await User.findById(userId);
+    if (!owner?.password_hash) {
+      return res.status(400).json({
+        success: false,
+        code: 'GOOGLE_ACCOUNT',
+        message: 'You sign in with Google, so your Google account protects your sign-in. Turn on 2-Step Verification in your Google account.'
+      });
+    }
+
     if (!['email', 'authenticator'].includes(method)) {
       return res.status(400).json({
         success: false,
@@ -354,6 +369,13 @@ async function updatePassword(req, res) {
     const user = await User.findById(userId);
     if (!user) {
       return res.status(404).json({ success: false, message: 'User not found' });
+    }
+    if (!user.password_hash) {
+      return res.status(400).json({
+        success: false,
+        code: 'GOOGLE_ACCOUNT',
+        message: 'You sign in with Google, so there is no Pholders password to change.'
+      });
     }
 
     const currentValid = await bcrypt.compare(current_password, user.password_hash);
