@@ -28,6 +28,7 @@ const adminNotifications = require('./adminNotifications');
 const realtimeService = require('./realtimeService');
 const Prescription = require('../models/Prescription');
 const doctorNotifications = require('./doctorNotifications');
+const pharmacyNotifications = require('./pharmacyNotifications');
 
 // status -> array of statuses it may transition to.
 // Note: cash orders go straight pending -> accepted -> preparing.
@@ -207,6 +208,12 @@ async function transition({
       // eslint-disable-next-line no-console
       console.error(`[orderStateMachine] marking prescription dispensed failed for order ${orderId}:`, err.message);
     }
+  }
+
+  // Tell the pharmacy when the patient or an admin cancels its order (never
+  // throws). A pharmacy declining an order is 'rejected', not this.
+  if (toStatus === 'cancelled') {
+    pharmacyNotifications.orderCancelled(updated, { actorType, notes });
   }
 
   // Tell the admins when a pharmacy declines an order (never throws).

@@ -1384,6 +1384,8 @@ class PrescriptionController {
                 console.error('notifyOrderPlaced failed:', e.message);
               });
               autoOrder = await Order.findByIdWithRelations(created.id);
+              // The pharmacy's inbox (never throws).
+              require('../services/pharmacyNotifications').orderPlaced(autoOrder || created);
               try {
                 realtimeService.emitToPatient(created.patient_id, 'order:placed', { order: autoOrder });
                 realtimeService.emitToPharmacy(created.pharmacy_id, 'order:incoming', { order: autoOrder });

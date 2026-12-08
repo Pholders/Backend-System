@@ -20,6 +20,11 @@ const notified = [];
 const orderNotifications = require('../services/orderNotifications');
 orderNotifications.notifyStatusChange = async (args) => { notified.push(args); };
 
+// The pharmacy's inbox would write to the database: record it instead.
+const pharmacyTold = [];
+const pharmacyNotifications = require('../services/pharmacyNotifications');
+pharmacyNotifications.orderCancelled = async (order, opts) => { pharmacyTold.push({ order, ...opts }); };
+
 const events = [];
 const realtimeService = require('../services/realtimeService');
 realtimeService.emitOrderEvent = (event, payload) => { events.push({ event, payload }); };
@@ -64,6 +69,7 @@ async function it(label, fn) {
   };
   historyRows.length = 0;
   notified.length = 0;
+  pharmacyTold.length = 0;
   events.length = 0;
   audits.length = 0;
   try {
@@ -94,6 +100,15 @@ async function it(label, fn) {
     assert.strictEqual(notified.length, 1);
     assert.strictEqual(notified[0].toStatus, 'cancelled');
     assert.strictEqual(events[0].event, 'order:cancelled');
+  });
+
+  await it("tells the pharmacy it was cancelled, by an admin, and why", async () => {
+    await call({ reason: 'Pharmacy closed', notify_patient: false });
+
+    assert.strictEqual(pharmacyTold.length, 1);
+    assert.strictEqual(pharmacyTold[0].order.pharmacy_id, 17);
+    assert.strictEqual(pharmacyTold[0].actorType, 'admin');
+    assert.strictEqual(pharmacyTold[0].notes, 'Pharmacy closed');
   });
 
   await it('notify_patient: false skips the patient but not the history or the event', async () => {

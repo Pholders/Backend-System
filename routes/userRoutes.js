@@ -14,6 +14,7 @@ const AppointmentController = require('../controllers/appointmentController');
 const ReviewController = require('../controllers/reviewController');
 const PaymentController = require('../controllers/paymentController');
 const DoctorNotificationController = require('../controllers/doctorNotificationController');
+const PharmacyNotificationController = require('../controllers/pharmacyNotificationController');
 const PHRController = require('../controllers/phrController');
 const authMiddleware = require('../middleware/auth');
 const { requireRole, preventAuthenticated } = require('../middleware/auth');
@@ -2234,6 +2235,11 @@ router.get('/doctor/notifications', authMiddleware, requireRole('doctor'), Docto
 router.patch('/doctor/notifications/read-all', authMiddleware, requireRole('doctor'), DoctorNotificationController.markAllRead);
 router.patch('/doctor/notifications/:id/read', authMiddleware, requireRole('doctor'), DoctorNotificationController.setRead);
 router.delete('/doctor/notifications/:id', authMiddleware, requireRole('doctor'), DoctorNotificationController.remove);
+// The pharmacy's inbox: new orders and cancellations
+router.get('/pharmacy/notifications', authMiddleware, requireRole('pharmacy'), PharmacyNotificationController.list);
+router.patch('/pharmacy/notifications/read-all', authMiddleware, requireRole('pharmacy'), PharmacyNotificationController.markAllRead);
+router.patch('/pharmacy/notifications/:id/read', authMiddleware, requireRole('pharmacy'), PharmacyNotificationController.setRead);
+router.delete('/pharmacy/notifications/:id', authMiddleware, requireRole('pharmacy'), PharmacyNotificationController.remove);
 // The browsers that show the doctor's notifications outside the portal.
 router.post('/doctor/push-token', authMiddleware, requireRole('doctor'), DoctorNotificationController.registerPushToken);
 router.delete('/doctor/push-token', authMiddleware, requireRole('doctor'), DoctorNotificationController.removePushToken);

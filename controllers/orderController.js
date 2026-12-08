@@ -24,6 +24,7 @@ const Prescription = require('../models/Prescription');
 const InventoryItem = require('../models/InventoryItem');
 const orderStateMachine = require('../services/orderStateMachine');
 const orderNotifications = require('../services/orderNotifications');
+const pharmacyNotifications = require('../services/pharmacyNotifications');
 const realtimeService = require('../services/realtimeService');
 const { pool } = require('../config/db');
 
@@ -141,6 +142,9 @@ class OrderController {
       });
 
       const enriched = await enrichOne(order);
+
+      // The pharmacy's inbox (never throws).
+      pharmacyNotifications.orderPlaced(enriched);
 
       // Real-time events. Patient sees 'order:placed'; pharmacy queue sees 'order:incoming'.
       try {
