@@ -166,19 +166,79 @@ class StripeService {
       return { payment: await Payment.getById(payment.id), newlyCompleted: false };
     }
 
+    let result = completed;
+    if (Payment.hasDeposit(completed)) {
+      // A no-show deposit: the card paid the deposit and the rest is paid
+      // at the clinic.
+      result = await Payment.setDepositStatus(completed.id, 'paid', ['pending']) || completed;
+    }
+
     await Appointment.confirmPaymentAndSchedule(payment.appointment_id);
 
     // Notify patient of confirmed payment — fire-and-forget
     notificationService.sendToPatient({
       patientId: payment.patient_id,
       type: 'appointment',
-      title: 'Payment Confirmed — Appointment Scheduled',
-      body: `Your payment of R${payment.amount} has been confirmed. Your appointment is now scheduled.`,
+      ...this.confirmedMessage(result),
       data: { appointmentId: payment.appointment_id, paymentId: payment.id }
     }).catch(err => console.error('Notification error (non-blocking):', err.message));
-    doctorNotifications.bookingConfirmed(payment.appointment_id, 'stripe');
+    doctorNotifications.bookingConfirmed(payment.appointment_id, result.payment_method || 'stripe');
 
-    return { payment: completed, newlyCompleted: true };
+    return { payment: result, newlyCompleted: true };
+  }
+
+  /** The patient's "booking confirmed" message for a paid booking. */
+  static confirmedMessage(payment) {
+    if (Payment.hasDeposit(payment)) {
+      const deposit = Number(payment.deposit_amount);
+      const balance = Math.max(0, Number(payment.amount) - deposit);
+      return {
+        title: 'Deposit Paid — Appointment Scheduled',
+        body: `Your R${deposit} deposit has been paid and your appointment is scheduled. `
+          + `Please bring the remaining R${balance} on the day of your visit.`
+      };
+    }
+    return {
+      title: 'Payment Confirmed — Appointment Scheduled',
+      body: `Your payment of R${payment.amount} has been confirmed. Your appointment is now scheduled.`
+    };
+  }
+
+  /**
+   * Settle a booking's no-show deposit when it is cancelled: paid back in
+   * full 24 hours or more ahead, kept for the doctor after that.
+   * Safe to call for any appointment; without a paid deposit it does nothing.
+   * @returns {Promise<{ outcome: 'none'|'refunded'|'forfeited', amount?: number }>}
+   */
+  static async settleDepositOnCancel(appointmentId, { refundCutoffHours = 24 } = {}) {
+    const payment = await Payment.findDepositByAppointment(appointmentId);
+    if (!payment || payment.deposit_status !== 'paid') return { outcome: 'none' };
+
+    const amount = Number(payment.deposit_amount);
+    const refundable = await Appointment.startsMoreThanHoursAhead(appointmentId, refundCutoffHours);
+    if (!refundable) {
+      const kept = await Payment.setDepositStatus(payment.id, 'forfeited', ['paid']);
+      return kept ? { outcome: 'forfeited', amount } : { outcome: 'none' };
+    }
+
+    // Claim it first so two cancels can't both refund; give it back to
+    // 'paid' if Stripe refuses, so it can be tried again.
+    const claimed = await Payment.setDepositStatus(payment.id, 'refunded', ['paid']);
+    if (!claimed) return { outcome: 'none' };
+    try {
+      await stripe.refunds.create({
+        payment_intent: Payment.stripeIntentIdOf(payment),
+        amount: Math.round(amount * 100),
+        reason: 'requested_by_customer',
+        metadata: { kind: 'no_show_deposit', paymentId: String(payment.id), appointmentId: String(appointmentId) }
+      }, {
+        idempotencyKey: `no-show-deposit-refund-${payment.id}`
+      });
+    } catch (error) {
+      await Payment.setDepositStatus(payment.id, 'paid', ['refunded']);
+      throw error;
+    }
+    return { outcome: 'refunded', amount };
   }
 
   /**
@@ -190,7 +250,8 @@ class StripeService {
   static async cancelPendingPayment(payment) {
     const intentId = Payment.stripeIntentIdOf(payment);
 
-    if (payment.payment_method === 'stripe' && intentId) {
+    // Card payments, and cash bookings paying a no-show deposit by card
+    if ((payment.payment_method === 'stripe' || Payment.hasDeposit(payment)) && intentId) {
       let intent = null;
       try {
         intent = await stripe.paymentIntents.retrieve(intentId, { expand: ['latest_charge'] });

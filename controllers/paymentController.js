@@ -5,6 +5,7 @@ const AuditLog = require('../models/AuditLog');
 const notificationService = require('../services/notificationService');
 const doctorNotifications = require('../services/doctorNotifications');
 const StripeService = require('../services/stripeService');
+const noShowPolicy = require('../services/noShowPolicy');
 const stripe = require('stripe')(process.env.STRIPE_SECRET_KEY || '');
 
 class PaymentController {
@@ -94,12 +95,30 @@ class PaymentController {
         });
       }
 
+      const doctor = await Doctor.findById(appointment.doctor_id);
+      const consultationFee = Doctor.consultationFeeFor(doctor);
+
+      // Missed appointments limit how a patient can pay (services/noShowPolicy.js)
+      const policy = await noShowPolicy.forPatient(patientId, consultationFee);
+      const check = noShowPolicy.checkMethod(policy, paymentMethod);
+      if (!check.allowed) {
+        return res.status(403).json({
+          success: false,
+          code: check.code,
+          message: check.reason,
+          data: { noShowPolicy: policy }
+        });
+      }
+      const depositAmount = paymentMethod === 'cash_on_arrival' && policy.depositRequired
+        ? policy.depositAmount
+        : null;
+
       // Two attempts: if a parallel request creates the pending payment between our
       // lookup and insert, the unique index rejects ours and we resume theirs instead.
       for (let attempt = 0; attempt < 2; attempt++) {
         const existing = await Payment.findPendingByAppointment(appointment.id);
         if (existing) {
-          const resumed = await PaymentController._resumePendingPayment(existing, paymentMethod);
+          const resumed = await PaymentController._resumePendingPayment(existing, paymentMethod, depositAmount);
 
           if (resumed?.error) {
             return res.status(resumed.error).json({ success: false, message: resumed.message });
@@ -126,9 +145,6 @@ class PaymentController {
           }
         }
 
-        const doctor = await Doctor.findById(appointment.doctor_id);
-        const consultationFee = Doctor.consultationFeeFor(doctor);
-
         // Create payment record
         let payment;
         try {
@@ -139,25 +155,28 @@ class PaymentController {
             amount: consultationFee,
             payment_method: paymentMethod,
             medical_aid_number: medicalAidNumber,
-            medical_aid_provider: medicalAidProvider
+            medical_aid_provider: medicalAidProvider,
+            deposit_amount: depositAmount
           });
         } catch (createError) {
           if (createError.code === '23505' && attempt === 0) continue;
           throw createError;
         }
 
-        // If Stripe, create Stripe intent
+        // A card payment, or the card deposit on a cash booking
         let stripeIntent = null;
-        if (paymentMethod === 'stripe') {
+        if (paymentMethod === 'stripe' || depositAmount !== null) {
+          const chargeNow = depositAmount !== null ? depositAmount : consultationFee;
           try {
             stripeIntent = await stripe.paymentIntents.create({
-              amount: Math.round(consultationFee * 100), // Convert to cents
+              amount: Math.round(chargeNow * 100), // Convert to cents
               currency: 'zar',
               metadata: {
                 appointmentId: appointment.id,
                 patientId: patientId,
                 doctorId: appointment.doctor_id,
-                paymentId: payment.id
+                paymentId: payment.id,
+                ...(depositAmount !== null ? { kind: 'no_show_deposit' } : {})
               }
             }, {
               idempotencyKey: `appointment-payment-${payment.id}`
@@ -189,7 +208,9 @@ class PaymentController {
 
         return res.status(200).json({
           success: true,
-          message: 'Payment initialized successfully',
+          message: depositAmount !== null
+            ? policy.reason
+            : 'Payment initialized successfully',
           data: PaymentController._initPaymentData(payment, {
             status: 'pending',
             clientSecret: stripeIntent ? stripeIntent.client_secret : null,
@@ -214,8 +235,12 @@ class PaymentController {
    * Returns the response data to resume it, `{ error, message }` when it can't
    * be replaced yet, or null once it has been retired and a new payment is needed.
    */
-  static async _resumePendingPayment(existing, paymentMethod) {
-    if (existing.payment_method !== paymentMethod) {
+  static async _resumePendingPayment(existing, paymentMethod, depositAmount = null) {
+    // A different method, or a cash booking whose deposit rule changed since
+    // (a no-show was recorded meanwhile): replace it.
+    const depositChanged = paymentMethod === 'cash_on_arrival'
+      && Payment.hasDeposit(existing) !== (depositAmount !== null);
+    if (existing.payment_method !== paymentMethod || depositChanged) {
       // Patient switched method: cancel the old PaymentIntent (if any) first
       const outcome = await StripeService.cancelPendingPayment(existing);
       if (outcome === 'completed') {
@@ -232,7 +257,7 @@ class PaymentController {
       return null;
     }
 
-    if (paymentMethod !== 'stripe') {
+    if (paymentMethod !== 'stripe' && !Payment.hasDeposit(existing)) {
       return PaymentController._initPaymentData(existing, { status: 'pending', resumed: true });
     }
 
@@ -274,11 +299,18 @@ class PaymentController {
    * Response body for POST /payments/initialize
    */
   static _initPaymentData(payment, { status, clientSecret = null, resumed, stripeStatus = null }) {
+    const deposit = Payment.hasDeposit(payment) ? Number(payment.deposit_amount) : null;
     return {
       paymentId: payment.id,
       appointmentId: payment.appointment_id,
       amount: Number(payment.amount),
       paymentMethod: payment.payment_method,
+      // A no-show deposit: paid by card now, the rest at the clinic
+      depositRequired: deposit !== null,
+      depositAmount: deposit,
+      amountDueNow: deposit !== null
+        ? deposit
+        : (payment.payment_method === 'stripe' ? Number(payment.amount) : 0),
       status,
       resumed,
       stripeClientSecret: clientSecret,
@@ -330,7 +362,7 @@ class PaymentController {
         });
       }
 
-      if (payment.payment_method !== 'stripe') {
+      if (payment.payment_method !== 'stripe' && !Payment.hasDeposit(payment)) {
         return res.status(400).json({
           success: false,
           message: 'This payment is not a Stripe payment'
@@ -479,6 +511,42 @@ class PaymentController {
           success: false,
           message: 'This payment is not marked as cash on arrival'
         });
+      }
+
+      // A booking with a no-show deposit is confirmed by paying the deposit
+      // (confirm-stripe), not here.
+      if (Payment.hasDeposit(payment)) {
+        if (payment.payment_status === 'completed') {
+          return res.status(200).json({
+            success: true,
+            message: 'Your deposit is paid and your appointment is confirmed.',
+            data: {
+              paymentId: payment.id,
+              status: 'completed',
+              amount: payment.amount,
+              depositAmount: Number(payment.deposit_amount),
+              appointmentId: payment.appointment_id
+            }
+          });
+        }
+        return res.status(409).json({
+          success: false,
+          code: 'NO_SHOW_DEPOSIT_REQUIRED',
+          message: `Please pay the ${noShowPolicy.formatRand(payment.deposit_amount)} deposit to confirm this booking.`
+        });
+      }
+
+      // The rules may have changed since this payment was started
+      if (payment.payment_status === 'pending') {
+        const policy = await noShowPolicy.forPatient(patientId, payment.amount);
+        if (policy.cardOnly || policy.depositRequired) {
+          return res.status(policy.cardOnly ? 403 : 409).json({
+            success: false,
+            code: policy.cardOnly ? 'NO_SHOW_CARD_ONLY' : 'NO_SHOW_DEPOSIT_REQUIRED',
+            message: policy.reason,
+            data: { noShowPolicy: policy }
+          });
+        }
       }
 
       // Update payment status to completed
@@ -842,6 +910,14 @@ class PaymentController {
       const completedAppointments = await Appointment.getByPatientIdAndStatus(patientId, 'completed');
       const isReturningPatient = completedAppointments && completedAppointments.length > 0;
 
+      // Optional ?doctorId= caps the deposit at that doctor's fee
+      let consultationFee = null;
+      if (req.query && req.query.doctorId) {
+        const doctor = await Doctor.findById(req.query.doctorId);
+        if (doctor) consultationFee = Doctor.consultationFeeFor(doctor);
+      }
+      const policy = await noShowPolicy.forPatient(patientId, consultationFee);
+
       const availableMethods = [
         {
           method: 'stripe',
@@ -853,14 +929,19 @@ class PaymentController {
           method: 'cash_on_arrival',
           label: 'Cash on Arrival',
           description: 'Pay in cash when you arrive at the clinic',
-          available: true
+          available: !policy.cardOnly,
+          restricted: policy.cardOnly ? policy.reason : null,
+          depositRequired: policy.depositRequired,
+          depositAmount: policy.depositAmount
         },
         {
           method: 'medical_aid',
           label: 'Medical Aid',
           description: 'Use your medical aid for payment',
-          available: isReturningPatient,
-          restricted: !isReturningPatient ? 'Only available for returning patients with completed appointments' : null
+          available: isReturningPatient && !policy.cardOnly,
+          restricted: policy.cardOnly
+            ? policy.reason
+            : (!isReturningPatient ? 'Only available for returning patients with completed appointments' : null)
         }
       ];
 
@@ -869,7 +950,8 @@ class PaymentController {
         message: 'Available payment methods retrieved successfully',
         data: {
           isReturningPatient,
-          availableMethods
+          availableMethods,
+          noShowPolicy: policy
         }
       });
     } catch (error) {

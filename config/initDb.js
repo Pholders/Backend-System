@@ -30,6 +30,7 @@ const { runMigration: createPatientMedicationTables } = require('./createPatient
 const { runMigration: createMedicationDosesTable } = require('./createMedicationDosesTable');
 const { runMigration: addAppointmentDayBeforeReminder } = require('./addAppointmentDayBeforeReminder');
 const { runMigration: addMedicationRefillReminder } = require('./addMedicationRefillReminder');
+const { runMigration: addNoShowDeposits } = require('./addNoShowDeposits');
 const addFirebaseAuthSupport = require('./addFirebaseAuthSupport');
 const { runMigration: fixAppointmentReminderHistory } = require('./fixAppointmentReminderHistory');
 const { runMigration: createMedicalHistoryTables } = require('./createMedicalHistoryTables');
@@ -169,6 +170,9 @@ const initializeDatabase = async () => {
 
     // The refill date each medication was last reminded for (jobs/refillReminders.js)
     await addMedicationRefillReminder();
+
+    // No-show deposits on cash bookings (services/noShowPolicy.js)
+    await addNoShowDeposits();
 
     // Orders v1 (orders table, status history, link claims to orders, add 'order' notification type)
     await createOrdersTables();

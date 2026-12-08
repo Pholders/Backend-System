@@ -62,7 +62,8 @@ class Payment {
       stripe_transaction_id = null,
       medical_aid_number = null,
       medical_aid_provider = null,
-      notes = null
+      notes = null,
+      deposit_amount = null
     } = paymentData;
 
     const query = `
@@ -77,9 +78,12 @@ class Payment {
         stripe_transaction_id,
         medical_aid_number,
         medical_aid_provider,
-        notes
+        notes,
+        deposit_amount,
+        deposit_status
       )
-      VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7, $8, $9, $10)
+      VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7, $8, $9, $10, $11,
+              CASE WHEN $11::numeric IS NULL THEN NULL ELSE 'pending' END)
       RETURNING *;
     `;
 
@@ -94,7 +98,8 @@ class Payment {
         stripe_transaction_id,
         medical_aid_number,
         medical_aid_provider,
-        notes
+        notes,
+        deposit_amount
       ]);
       return result.rows[0];
     } catch (error) {
@@ -197,6 +202,55 @@ class Payment {
       return result.rows[0] || null;
     } catch (error) {
       console.error('Error completing Stripe payment:', error);
+      throw error;
+    }
+  }
+
+  /**
+   * Whether a payment carries a no-show deposit (services/noShowPolicy.js):
+   * a cash booking with a card payment for the deposit.
+   */
+  static hasDeposit(payment) {
+    return !!payment && payment.deposit_amount !== null && payment.deposit_amount !== undefined;
+  }
+
+  /**
+   * The paid booking on an appointment that carries a no-show deposit, if any.
+   */
+  static async findDepositByAppointment(appointmentId) {
+    const query = `
+      SELECT * FROM payments
+      WHERE appointment_id = $1 AND deposit_amount IS NOT NULL AND payment_status = 'completed'
+      ORDER BY id DESC
+      LIMIT 1;
+    `;
+
+    try {
+      const result = await pool.query(query, [appointmentId]);
+      return result.rows[0] || null;
+    } catch (error) {
+      console.error('Error fetching deposit payment:', error);
+      throw error;
+    }
+  }
+
+  /**
+   * Move a no-show deposit on, only from one of `from`, so two requests
+   * can't both refund or keep it. Returns null when it had moved on already.
+   */
+  static async setDepositStatus(paymentId, status, from) {
+    const query = `
+      UPDATE payments
+      SET deposit_status = $2, updated_at = CURRENT_TIMESTAMP
+      WHERE id = $1 AND deposit_amount IS NOT NULL AND deposit_status = ANY($3::text[])
+      RETURNING *;
+    `;
+
+    try {
+      const result = await pool.query(query, [paymentId, status, from]);
+      return result.rows[0] || null;
+    } catch (error) {
+      console.error('Error updating deposit status:', error);
       throw error;
     }
   }
