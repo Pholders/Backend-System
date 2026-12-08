@@ -23,6 +23,7 @@ router.delete('/appointments/:appointmentId/notes/:noteId', authMiddleware, requ
 router.post('/appointments/auto-cancel-expired', authMiddleware, requireRole('admin'), AppointmentController.autoCancelExpiredPayments);
 router.post('/appointments/:appointmentId/accept', authMiddleware, requireRole('doctor'), AppointmentController.acceptAppointment);
 router.post('/appointments/:appointmentId/complete', authMiddleware, requireRole('doctor'), AppointmentController.completeAppointment);
+router.post('/appointments/:appointmentId/no-show', authMiddleware, requireRole('doctor'), AppointmentController.markNoShow);
 
 router.get('/doctors/:doctorId/availability', authMiddleware, requireRole('patient'), DoctorController.getAvailability);
 

@@ -7,6 +7,7 @@ const notificationService = require('../services/notificationService');
 const doctorNotifications = require('../services/doctorNotifications');
 const StripeService = require('../services/stripeService');
 const AppointmentCleanupService = require('../services/appointmentCleanupService');
+const noShowPolicy = require('../services/noShowPolicy');
 
 /**
  * Appointment Controller
@@ -520,22 +521,40 @@ class AppointmentController {
       const cancelledAppointment = await Appointment.cancel(appointmentId);
       doctorNotifications.appointmentCancelled(appointmentId);
 
+      // A no-show deposit is paid back 24 hours or more ahead, kept after.
+      // The cancel stands either way; a failed refund stays 'paid' to retry.
+      let deposit = { outcome: 'none' };
+      try {
+        deposit = await StripeService.settleDepositOnCancel(appointment.id, {
+          refundCutoffHours: noShowPolicy.DEPOSIT_REFUND_CUTOFF_HOURS
+        });
+      } catch (depositError) {
+        console.error(`Deposit refund failed for appointment ${appointment.id}:`, depositError.message);
+        deposit = { outcome: 'refund_failed' };
+      }
+      const depositNote = {
+        refunded: ` Your ${noShowPolicy.formatRand(deposit.amount)} deposit will be refunded to your card within 10 working days.`,
+        forfeited: ` Because it was cancelled less than 24 hours ahead, your ${noShowPolicy.formatRand(deposit.amount)} deposit is not refunded.`,
+        refund_failed: ' We could not refund your deposit just now. We will try again, or contact support.'
+      }[deposit.outcome] || '';
+
       // Notify patient — fire-and-forget
       notificationService.sendToPatient({
         patientId,
         type: 'appointment',
         title: 'Appointment Cancelled',
-        body: `Your appointment on ${new Date(appointment.appointment_date).toDateString()} at ${appointment.time_slot} has been cancelled.`,
+        body: `Your appointment on ${new Date(appointment.appointment_date).toDateString()} at ${appointment.time_slot} has been cancelled.${depositNote}`,
         data: { appointmentId: parseInt(appointmentId) }
       }).catch(err => console.error('Notification error (non-blocking):', err.message));
 
       res.json({
         success: true,
-        message: 'Appointment cancelled successfully',
+        message: `Appointment cancelled successfully.${depositNote}`,
         data: {
           appointmentId: cancelledAppointment.id,
           status: cancelledAppointment.status,
-          cancelledAt: cancelledAppointment.updated_at
+          cancelledAt: cancelledAppointment.updated_at,
+          deposit: deposit.outcome === 'none' ? null : deposit
         }
       });
     } catch (error) {
@@ -1011,6 +1030,12 @@ class AppointmentController {
         await Payment.updatePaymentStatus(payment.id, 'completed');
       }
 
+      // The patient came: a no-show deposit was taken off their bill
+      const depositPayment = await Payment.findDepositByAppointment(appointmentId);
+      if (depositPayment) {
+        await Payment.setDepositStatus(depositPayment.id, 'applied', ['paid']);
+      }
+
       // Notify patient that consultation is complete — fire-and-forget
       notificationService.sendToPatient({
         patientId: appointment.patient_id,
@@ -1037,6 +1062,90 @@ class AppointmentController {
       res.status(500).json({
         success: false,
         message: 'Error completing appointment',
+        error: error.message
+      });
+    }
+  }
+
+  /**
+   * Doctor: the patient didn't come.
+   * POST /appointments/:appointmentId/no-show
+   *
+   * Only the appointment's doctor, only for a paid appointment, and only once
+   * its start time has passed. A no-show deposit on it is kept for the
+   * doctor. Missed appointments decide how the patient can pay next time
+   * (services/noShowPolicy.js), which they're told here.
+   */
+  static async markNoShow(req, res) {
+    try {
+      const doctorId = req.user.id;
+      const { appointmentId } = req.params;
+
+      const appointment = await Appointment.findById(appointmentId);
+      if (!appointment) {
+        return res.status(404).json({ success: false, message: 'Appointment not found' });
+      }
+      if (appointment.doctor_id !== doctorId) {
+        return res.status(403).json({
+          success: false,
+          message: 'You do not have permission to update this appointment'
+        });
+      }
+
+      const marked = await Appointment.markNoShow(appointment.id);
+      if (!marked) {
+        const reason = {
+          'no-show': 'This appointment is already marked as missed.',
+          pending_payment: 'This booking was never paid for, so it will be released automatically.',
+          completed: 'This appointment is already completed.',
+          cancelled: 'This appointment was cancelled.'
+        }[appointment.status] || 'You can mark a patient as not attending once the appointment time has passed.';
+        return res.status(appointment.status === 'no-show' ? 409 : 400).json({
+          success: false,
+          message: reason
+        });
+      }
+
+      // Their deposit, if they paid one, goes to the doctor
+      const depositPayment = await Payment.findDepositByAppointment(appointment.id);
+      const kept = depositPayment
+        ? await Payment.setDepositStatus(depositPayment.id, 'forfeited', ['paid'])
+        : null;
+
+      const policy = await noShowPolicy.forPatient(appointment.patient_id);
+      const next = policy.cardOnly
+        ? ' Until then, bookings need to be paid by card.'
+        : (policy.depositRequired
+          ? ` Your next pay-at-clinic booking needs a ${noShowPolicy.formatRand(policy.depositAmount)} deposit.`
+          : '');
+      const keptNote = kept ? ` Your ${noShowPolicy.formatRand(kept.deposit_amount)} deposit goes to the doctor.` : '';
+
+      notificationService.sendToPatient({
+        patientId: appointment.patient_id,
+        type: 'appointment',
+        title: 'You missed your appointment',
+        body: `Dr. ${appointment.doctor_last_name || ''} marked your appointment on `
+          + `${new Date(appointment.appointment_date).toDateString()} at ${appointment.time_slot} as missed.`
+          + keptNote
+          + (policy.cardOnly && policy.until ? ` You can pay at the clinic again from ${policy.until}.` : '')
+          + next,
+        data: { appointmentId: appointment.id, action: 'book_again' }
+      }).catch(err => console.error('Notification error (non-blocking):', err.message));
+
+      return res.status(200).json({
+        success: true,
+        message: 'Appointment marked as missed',
+        data: {
+          appointmentId: marked.id,
+          status: marked.status,
+          depositKept: kept ? Number(kept.deposit_amount) : 0
+        }
+      });
+    } catch (error) {
+      console.error('❌ Error marking no-show:', error);
+      return res.status(500).json({
+        success: false,
+        message: 'Error marking the appointment as missed',
         error: error.message
       });
     }

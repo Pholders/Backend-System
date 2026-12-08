@@ -2146,6 +2146,9 @@ router.post('/appointments/:appointmentId/accept', authMiddleware, requireRole('
 // Doctor: Mark appointment as completed after consultation
 router.post('/appointments/:appointmentId/complete', authMiddleware, requireRole('doctor'), AppointmentController.completeAppointment);
 
+// Doctor: the patient didn't attend (after the appointment time)
+router.post('/appointments/:appointmentId/no-show', authMiddleware, requireRole('doctor'), AppointmentController.markNoShow);
+
 /**
  * Appointment Reminder Routes
  */

@@ -370,6 +370,56 @@ class Appointment {
   }
 
   /**
+   * A patient's missed appointments in the last `days` days, by appointment
+   * date, and the earliest of them (the first to leave the window).
+   * @returns {{ count: number, oldest: Date|null }}
+   */
+  static async recentNoShows(patient_id, days = 90) {
+    const result = await query(
+      `SELECT COUNT(*)::int AS count, MIN(appointment_date) AS oldest
+       FROM appointments
+       WHERE patient_id = $1
+         AND status = 'no-show'
+         AND appointment_date >= CURRENT_DATE - ($2::int * INTERVAL '1 day')`,
+      [patient_id, days]
+    );
+    const row = result.rows[0] || {};
+    return { count: Number(row.count) || 0, oldest: row.oldest || null };
+  }
+
+  /**
+   * Mark a paid appointment as missed. Only once its start time has passed,
+   * and only from scheduled or rescheduled, in one statement so it can't
+   * race a completion. Returns null when it couldn't be marked.
+   */
+  static async markNoShow(appointment_id) {
+    const result = await query(
+      `UPDATE appointments
+       SET status = 'no-show', updated_at = CURRENT_TIMESTAMP
+       WHERE id = $1
+         AND status IN ('scheduled', 'rescheduled')
+         AND (appointment_date + time_slot::time) <= LOCALTIMESTAMP
+       RETURNING *`,
+      [appointment_id]
+    );
+    return result.rows[0] || null;
+  }
+
+  /**
+   * Whether an appointment starts more than `hours` hours from now (the
+   * same clock as the reschedule cut-off).
+   */
+  static async startsMoreThanHoursAhead(appointment_id, hours) {
+    const result = await query(
+      `SELECT (appointment_date + time_slot::time) > LOCALTIMESTAMP + ($2::int * INTERVAL '1 hour') AS ahead
+       FROM appointments
+       WHERE id = $1`,
+      [appointment_id, hours]
+    );
+    return result.rows[0]?.ahead === true;
+  }
+
+  /**
    * Confirm payment and change status from pending_payment to scheduled
    */
   static async confirmPaymentAndSchedule(appointment_id) {
