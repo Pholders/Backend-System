@@ -2242,14 +2242,18 @@ router.get('/doctor/notifications', authMiddleware, requireRole('doctor'), Docto
 router.patch('/doctor/notifications/read-all', authMiddleware, requireRole('doctor'), DoctorNotificationController.markAllRead);
 router.patch('/doctor/notifications/:id/read', authMiddleware, requireRole('doctor'), DoctorNotificationController.setRead);
 router.delete('/doctor/notifications/:id', authMiddleware, requireRole('doctor'), DoctorNotificationController.remove);
-// The pharmacy's inbox: new orders and cancellations
+// The pharmacy's inbox: orders, cancellations, routed claims and compliance alerts
 router.get('/pharmacy/notifications', authMiddleware, requireRole('pharmacy'), PharmacyNotificationController.list);
+router.get('/pharmacy/notifications/settings', authMiddleware, requireRole('pharmacy'), PharmacyNotificationController.getSettings);
+router.put('/pharmacy/notifications/settings', authMiddleware, requireRole('pharmacy'), PharmacyNotificationController.updateSettings);
 router.patch('/pharmacy/notifications/read-all', authMiddleware, requireRole('pharmacy'), PharmacyNotificationController.markAllRead);
 router.patch('/pharmacy/notifications/:id/read', authMiddleware, requireRole('pharmacy'), PharmacyNotificationController.setRead);
 router.delete('/pharmacy/notifications/:id', authMiddleware, requireRole('pharmacy'), PharmacyNotificationController.remove);
-// The browsers that show the doctor's notifications outside the portal.
+// The browsers that show doctor and pharmacy notifications outside the portal.
 router.post('/doctor/push-token', authMiddleware, requireRole('doctor'), DoctorNotificationController.registerPushToken);
 router.delete('/doctor/push-token', authMiddleware, requireRole('doctor'), DoctorNotificationController.removePushToken);
+router.post('/pharmacy/push-token', authMiddleware, requireRole('pharmacy'), PharmacyNotificationController.registerPushToken);
+router.delete('/pharmacy/push-token', authMiddleware, requireRole('pharmacy'), PharmacyNotificationController.removePushToken);
 
 /**
  * Stripe Payment Routes (Enhanced Stripe Integration)

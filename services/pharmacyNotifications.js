@@ -2,11 +2,40 @@
  * Pharmacy Notifications
  * What a pharmacy is told on the portal's Notifications page. Each function is
  * called fire-and-forget and never throws: a failed notification must not
- * undo an order or a cancellation.
+ * undo an order, a cancellation, a claim routing or a compliance check.
  */
 
 const PharmacyNotification = require('../models/PharmacyNotification');
+const PharmacyPushToken = require('../models/PharmacyPushToken');
 const Order = require('../models/Order');
+const pushService = require('./pushService');
+
+/**
+ * The kinds a pharmacy can switch off in Notification Settings. Each event
+ * names the one it belongs to; anything not switched off is sent.
+ */
+const PREFERENCE_KEYS = ['newOrders', 'orderCancellations', 'claimRequests', 'complianceAlerts'];
+
+/** Null when [value] is a valid set of choices, else what is wrong with it. */
+function preferencesProblem(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return 'notificationPreferences must be an object of on/off choices';
+  }
+  for (const [key, on] of Object.entries(value)) {
+    if (!PREFERENCE_KEYS.includes(key)) {
+      return `Unknown notification choice: ${key}. Allowed: ${PREFERENCE_KEYS.join(', ')}`;
+    }
+    if (typeof on !== 'boolean') return `${key} must be true or false`;
+  }
+  return null;
+}
+
+/** Every choice, filling in "on" for any the pharmacy never touched. */
+function withDefaults(choices) {
+  const all = {};
+  for (const key of PREFERENCE_KEYS) all[key] = choices?.[key] !== false;
+  return all;
+}
 
 const PAYMENT = {
   cash: 'will pay cash',
@@ -41,10 +70,63 @@ async function loadOrder(orderOrId) {
   }
 }
 
-async function send(pharmacyId, type, title, body, data) {
+/**
+ * Shows the notification in each browser or device the pharmacy switched
+ * notifications on in. Best-effort and never throws: the inbox row is what
+ * counts. Tokens FCM no longer knows are dropped.
+ */
+async function pushToDevices(pharmacyId, notification) {
+  if (!pharmacyId || !notification) return [];
+  try {
+    const tokens = await PharmacyPushToken.tokensForPharmacy(pharmacyId);
+    if (tokens.length === 0) return [];
+    const results = await pushService.sendToTokens(tokens, {
+      title: notification.title,
+      body: notification.body,
+      data: {
+        notificationId: notification.id,
+        type: notification.type,
+        link: '/pharmacy/notifications',
+      },
+      webpush: {
+        notification: { icon: '/icons/Icon-192.png' },
+      },
+    });
+    await Promise.all(
+      results
+        .filter((r) => r.invalidToken)
+        .map((r) => PharmacyPushToken.removeInvalid(r.token).catch(() => {}))
+    );
+    return results;
+  } catch (error) {
+    console.error('Pharmacy push error (non-blocking):', error.message);
+    return [];
+  }
+}
+
+/** Tells an open portal tab at once, so its badge updates without a refresh. */
+function emitLive(pharmacyId, notification) {
+  try {
+    // Required here so this module loads without the socket server.
+    // eslint-disable-next-line global-require
+    require('./realtimeService').emitToPharmacy(pharmacyId, 'notification:new', { notification });
+  } catch (error) {
+    console.error('Pharmacy realtime error (non-blocking):', error.message);
+  }
+}
+
+async function send(pharmacyId, type, title, body, data, preference) {
   if (!pharmacyId) return null;
   try {
-    return await PharmacyNotification.create({ pharmacy_id: pharmacyId, type, title, body, data });
+    if (preference) {
+      const choices = await PharmacyNotification.preferencesFor(pharmacyId);
+      if (choices[preference] === false) return null;
+    }
+    const notification = await PharmacyNotification.create({ pharmacy_id: pharmacyId, type, title, body, data });
+    emitLive(pharmacyId, notification);
+    // Not awaited: whatever called this is not kept waiting on FCM.
+    pushToDevices(pharmacyId, notification);
+    return notification;
   } catch (error) {
     console.error('Pharmacy notification error (non-blocking):', error.message);
     return null;
@@ -62,7 +144,8 @@ async function orderPlaced(orderOrId) {
     'New order to review',
     `${patientName(order)} sent ${scriptLabel(order)}${medicineCount(order)} and ${how}. ` +
       'Accept or decline it on Orders.',
-    { orderId: order.id, prescriptionId: order.prescription_id, status: order.status }
+    { orderId: order.id, prescriptionId: order.prescription_id, status: order.status },
+    'newOrders'
   );
 }
 
@@ -84,11 +167,52 @@ async function orderCancelled(orderOrId, { actorType = 'patient', notes = null }
     'order',
     'Order cancelled',
     `${who}${reason} There is nothing more to prepare for it.`,
-    { orderId: order.id, prescriptionId: order.prescription_id, status: 'cancelled' }
+    { orderId: order.id, prescriptionId: order.prescription_id, status: 'cancelled' },
+    'orderCancellations'
+  );
+}
+
+/** The routing service picked this pharmacy for a patient's script. */
+async function claimRouted({ pharmacyId, routingId, prescriptionId, routingOrder = null }) {
+  return send(
+    pharmacyId,
+    'prescription_claim',
+    'Prescription claim to review',
+    `A patient's prescription #${prescriptionId} was routed to you. ` +
+      'Accept or reject it in Pending Claims.',
+    { routingId, prescriptionId, routingOrder },
+    'claimRequests'
+  );
+}
+
+/**
+ * A compliance check found this pharmacy's agreement below standard.
+ * [suspended] is true when it fell low enough to suspend the agreement.
+ */
+async function complianceAlert({ pharmacyId, agreementId, score, suspended = false }) {
+  const pct = `${Math.round(Number(score) * 100) / 100}%`;
+  const title = suspended ? 'Partnership agreement suspended' : 'Compliance below target';
+  const body = suspended
+    ? `Your compliance score fell to ${pct}, under the 60% minimum, so agreement #${agreementId} ` +
+      'is suspended. Contact support to have it reinstated.'
+    : `Your compliance score is ${pct}, under the 80% target for agreement #${agreementId}. ` +
+      'Below 60% the agreement is suspended.';
+  return send(
+    pharmacyId,
+    'compliance',
+    title,
+    body,
+    { agreementId, score: Number(score), suspended },
+    'complianceAlerts'
   );
 }
 
 module.exports = {
+  PREFERENCE_KEYS,
+  preferencesProblem,
+  withDefaults,
   orderPlaced,
   orderCancelled,
+  claimRouted,
+  complianceAlert,
 };

@@ -7,7 +7,7 @@ const { query } = require('../config/db');
  * no inbox can leak into another.
  */
 
-const VALID_TYPES = ['order'];
+const VALID_TYPES = ['order', 'prescription_claim', 'compliance'];
 
 class PharmacyNotification {
   static get VALID_TYPES() {
@@ -32,6 +32,9 @@ class PharmacyNotification {
         ON pharmacy_notifications(pharmacy_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_pharmacy_notifications_pharmacy_unread
         ON pharmacy_notifications(pharmacy_id) WHERE is_read = FALSE;
+
+      -- Which kinds the pharmacy wants. Null, or a missing key, means yes.
+      ALTER TABLE pharmacies ADD COLUMN IF NOT EXISTS notification_preferences JSONB;
     `);
     console.log('✅ pharmacy_notifications table ready');
   }
@@ -47,6 +50,30 @@ class PharmacyNotification {
       [pharmacy_id, type, title, body, data]
     );
     return result.rows[0];
+  }
+
+  /** The pharmacy's choices, or {} when it never made any. */
+  static async preferencesFor(pharmacy_id) {
+    const result = await query(
+      'SELECT notification_preferences FROM pharmacies WHERE id = $1',
+      [pharmacy_id]
+    );
+    return result.rows[0]?.notification_preferences || {};
+  }
+
+  /**
+   * Merges [changes] into the pharmacy's choices and returns all of them.
+   * Validate [changes] first (pharmacyNotifications.preferencesProblem).
+   */
+  static async updatePreferences(pharmacy_id, changes) {
+    const result = await query(
+      `UPDATE pharmacies
+       SET notification_preferences = COALESCE(notification_preferences, '{}'::jsonb) || $2::jsonb
+       WHERE id = $1
+       RETURNING notification_preferences`,
+      [pharmacy_id, JSON.stringify(changes)]
+    );
+    return result.rows[0]?.notification_preferences || null;
   }
 
   /** Newest first. */

@@ -1,6 +1,7 @@
 const { query } = require('../config/db');
 const AgreementCompliance = require('../models/AgreementCompliance');
 const PharmacyAgreement = require('../models/PharmacyAgreement');
+const pharmacyNotifications = require('./pharmacyNotifications');
 
 /**
  * Compliance Tracking Service
@@ -175,18 +176,52 @@ class ComplianceTrackingService {
 
           await PharmacyAgreement.suspend(agreement.id);
 
-          // TODO: Send notification to pharmacy
+          await this.notifyAgreementPharmacies(fullAgreement || agreement, {
+            agreementId: agreement.id,
+            score: agreement.compliance_score,
+            suspended: true,
+          });
         } else if (agreement.compliance_score < 80) {
           // Warning: Log alert
           console.log(
             `⚠️ LOW COMPLIANCE: Agreement ${agreement.id} (${agreement.entity_name}) - Compliance: ${agreement.compliance_score}%`
           );
 
-          // TODO: Send warning notification
+          await this.notifyAgreementPharmacies(fullAgreement || agreement, {
+            agreementId: agreement.id,
+            score: agreement.compliance_score,
+            suspended: false,
+          });
         }
       }
     } catch (error) {
       console.error('❌ Error handling low compliance:', error);
+    }
+  }
+
+  /**
+   * Sends a compliance alert to the pharmacy on an agreement, or to every
+   * current member of the group for a group agreement. Never throws.
+   */
+  static async notifyAgreementPharmacies(agreement, alert) {
+    try {
+      let pharmacyIds = [];
+      if (agreement.entity_type === 'pharmacy') {
+        pharmacyIds = [agreement.pharmacy_or_group_id];
+      } else if (agreement.entity_type === 'group') {
+        const result = await query(
+          'SELECT pharmacy_id FROM pharmacy_group_members WHERE group_id = $1 AND left_at IS NULL',
+          [agreement.pharmacy_or_group_id]
+        );
+        pharmacyIds = result.rows.map((r) => r.pharmacy_id);
+      }
+      await Promise.all(
+        pharmacyIds.filter(Boolean).map((pharmacyId) =>
+          pharmacyNotifications.complianceAlert({ pharmacyId, ...alert })
+        )
+      );
+    } catch (error) {
+      console.error('Compliance notification error (non-blocking):', error.message);
     }
   }
 
