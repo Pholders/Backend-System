@@ -3,6 +3,7 @@ const notificationService = require('./notificationService');
 const { TIERS, TIER_RANK, tierOrderSql } = require('../config/tiers');
 const PharmacyGroup = require('../models/PharmacyGroup');
 const PharmacyAgreement = require('../models/PharmacyAgreement');
+const pharmacyNotifications = require('./pharmacyNotifications');
 
 /**
  * Pharmacy Routing Service
@@ -235,10 +236,17 @@ class PharmacyRoutingService {
         routingOrder
       ]);
 
-      // TODO: Send notification to pharmacy via email/API
-      console.log(`📧 Claim notification sent to pharmacy ${pharmacy.pharmacy_name}`);
+      const routingId = result.rows[0].id;
 
-      return { success: true, routingId: result.rows[0].id };
+      // Fire-and-forget: never throws, and routing does not wait on it.
+      pharmacyNotifications.claimRouted({
+        pharmacyId: pharmacy.id,
+        routingId,
+        prescriptionId,
+        routingOrder,
+      });
+
+      return { success: true, routingId };
     } catch (error) {
       console.error(
         `❌ Error sending claim to pharmacy ${pharmacy.id}:`,

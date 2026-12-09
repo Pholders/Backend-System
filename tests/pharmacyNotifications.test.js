@@ -188,6 +188,147 @@ it('a malformed id is a 400', async () => {
   assert.strictEqual(res.statusCode, 400);
 });
 
+// ── routed claims and compliance ──────────────────────────────────────────
+it('a routed claim says which prescription and where to act on it', async () => {
+  created = [];
+  PharmacyNotification.create = capture;
+  await pharmacyNotifications.claimRouted({ pharmacyId: 17, routingId: 9, prescriptionId: 48, routingOrder: 1 });
+  const [n] = created;
+  assert.strictEqual(n.pharmacy_id, 17);
+  assert.strictEqual(n.type, 'prescription_claim');
+  assert.strictEqual(n.title, 'Prescription claim to review');
+  assert.strictEqual(
+    n.body,
+    "A patient's prescription #48 was routed to you. Accept or reject it in Pending Claims."
+  );
+  assert.deepStrictEqual(n.data, { routingId: 9, prescriptionId: 48, routingOrder: 1 });
+});
+
+it('a compliance warning gives the score and the suspension line', async () => {
+  created = [];
+  PharmacyNotification.create = capture;
+  await pharmacyNotifications.complianceAlert({ pharmacyId: 17, agreementId: 3, score: '72.456' });
+  const [n] = created;
+  assert.strictEqual(n.type, 'compliance');
+  assert.strictEqual(n.title, 'Compliance below target');
+  assert.match(n.body, /72\.46%, under the 80% target for agreement #3\. Below 60%/);
+  assert.deepStrictEqual(n.data, { agreementId: 3, score: 72.456, suspended: false });
+});
+
+it('a suspension says the agreement is suspended', async () => {
+  created = [];
+  PharmacyNotification.create = capture;
+  await pharmacyNotifications.complianceAlert({ pharmacyId: 17, agreementId: 3, score: 41, suspended: true });
+  assert.strictEqual(created[0].title, 'Partnership agreement suspended');
+  assert.match(created[0].body, /fell to 41%, under the 60% minimum, so agreement #3 is suspended/);
+});
+
+it('a group agreement alerts every current member of the group', async () => {
+  created = [];
+  PharmacyNotification.create = capture;
+  sent.length = 0;
+  answer = (sql) => (/pharmacy_group_members/.test(sql)
+    ? { rows: [{ pharmacy_id: 17 }, { pharmacy_id: 18 }] }
+    : { rows: [], rowCount: 0 });
+  // Required here: it loads the agreement models, which only need the stubbed db.
+  // eslint-disable-next-line global-require
+  const ComplianceTrackingService = require('../services/complianceTrackingService');
+  await ComplianceTrackingService.notifyAgreementPharmacies(
+    { entity_type: 'group', pharmacy_or_group_id: 4 },
+    { agreementId: 3, score: 70, suspended: false }
+  );
+  assert.deepStrictEqual(created.map((n) => n.pharmacy_id).sort(), [17, 18]);
+  const members = sent.find((q) => /pharmacy_group_members/.test(q.sql));
+  assert.match(members.sql, /left_at IS NULL/);
+  assert.deepStrictEqual(members.params, [4]);
+  answer = () => ({ rows: [], rowCount: 0 });
+});
+
+// ── notification settings ─────────────────────────────────────────────────
+it('a kind the pharmacy switched off is not sent', async () => {
+  created = [];
+  PharmacyNotification.create = capture;
+  const realPrefs = PharmacyNotification.preferencesFor;
+  PharmacyNotification.preferencesFor = async () => ({ newOrders: false });
+  try {
+    assert.strictEqual(await pharmacyNotifications.orderPlaced(order), null);
+    assert.strictEqual(created.length, 0);
+    // Other kinds still go through.
+    await pharmacyNotifications.orderCancelled(order);
+    assert.strictEqual(created.length, 1);
+  } finally {
+    PharmacyNotification.preferencesFor = realPrefs;
+  }
+});
+
+it('settings fill in "on" for choices never made', async () => {
+  answer = () => ({ rows: [{ notification_preferences: { claimRequests: false } }] });
+  const res = fakeRes();
+  await PharmacyNotificationController.getSettings({ user: { id: 17 } }, res);
+  assert.strictEqual(res.statusCode, 200);
+  assert.deepStrictEqual(res.body.data.notificationPreferences, {
+    newOrders: true,
+    orderCancellations: true,
+    claimRequests: false,
+    complianceAlerts: true,
+  });
+  answer = () => ({ rows: [], rowCount: 0 });
+});
+
+it('saving settings merges the changes into this pharmacy only', async () => {
+  sent.length = 0;
+  answer = () => ({ rows: [{ notification_preferences: { newOrders: false } }] });
+  const res = fakeRes();
+  await PharmacyNotificationController.updateSettings(
+    { user: { id: 17 }, body: { newOrders: false } }, res);
+  assert.strictEqual(res.statusCode, 200);
+  assert.strictEqual(res.body.data.notificationPreferences.newOrders, false);
+  assert.strictEqual(res.body.data.notificationPreferences.complianceAlerts, true);
+  assert.match(sent[0].sql, /\|\| \$2::jsonb/);
+  assert.deepStrictEqual(sent[0].params, [17, '{"newOrders":false}']);
+  answer = () => ({ rows: [], rowCount: 0 });
+});
+
+it('unknown or non-boolean settings are a 400 and nothing is saved', async () => {
+  for (const body of [{ gossip: true }, { newOrders: 'no' }, ['newOrders']]) {
+    sent.length = 0;
+    const res = fakeRes();
+    await PharmacyNotificationController.updateSettings({ user: { id: 17 }, body }, res);
+    assert.strictEqual(res.statusCode, 400, JSON.stringify(body));
+    assert.strictEqual(sent.length, 0);
+  }
+});
+
+// ── push tokens ───────────────────────────────────────────────────────────
+it('a push token is registered for the signed-in pharmacy', async () => {
+  sent.length = 0;
+  const token = `  ${'f'.repeat(40)}  `;
+  const res = fakeRes();
+  await PharmacyNotificationController.registerPushToken({ user: { id: 17 }, body: { token } }, res);
+  assert.strictEqual(res.statusCode, 200);
+  assert.deepStrictEqual(sent[0].params, [17, 'f'.repeat(40)]);
+});
+
+it('a missing or junk push token is a 400', async () => {
+  for (const body of [{}, { token: 'short' }, { token: 42 }]) {
+    const res = fakeRes();
+    await PharmacyNotificationController.registerPushToken({ user: { id: 17 }, body }, res);
+    assert.strictEqual(res.statusCode, 400, JSON.stringify(body));
+  }
+});
+
+it('removing a push token is scoped to the signed-in pharmacy', async () => {
+  sent.length = 0;
+  answer = () => ({ rows: [], rowCount: 1 });
+  const res = fakeRes();
+  await PharmacyNotificationController.removePushToken(
+    { user: { id: 17 }, body: { token: 'f'.repeat(40) } }, res);
+  assert.strictEqual(res.statusCode, 200);
+  assert.match(sent[0].sql, /pharmacy_id = \$1 AND token = \$2/);
+  assert.deepStrictEqual(sent[0].params, [17, 'f'.repeat(40)]);
+  answer = () => ({ rows: [], rowCount: 0 });
+});
+
 // ── report ────────────────────────────────────────────────────────────────
 (async () => {
   for (const { label, fn } of tests) {
