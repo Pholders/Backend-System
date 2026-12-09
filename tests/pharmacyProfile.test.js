@@ -99,6 +99,85 @@ it('a body with nothing editable is refused', async () => {
   assert.strictEqual(lastUpdate(), undefined);
 });
 
+// ── Hours and Services ────────────────────────────────────────────────────
+const fullWeek = {
+  monday: ['08:00-18:00'],
+  tuesday: ['08:00-18:00'],
+  wednesday: ['08:00-18:00'],
+  thursday: ['08:00-18:00'],
+  friday: ['08:00-13:00', '14:00-18:00'],
+  saturday: ['09:00-13:00'],
+  sunday: [],
+};
+
+it('the Hours and Services page saves as sent, with a numeric-string radius', async () => {
+  sent.length = 0;
+  const res = fakeRes();
+  await PharmacyController.updateProfile(request({
+    is_24_hours: false,
+    operating_hours: fullWeek,
+    delivery_available: true,
+    delivery_radius: '5',
+    website: null,
+    description: null,
+  }), res);
+  assert.strictEqual(res.statusCode, 200, JSON.stringify(res.body));
+  // Column -> value, whatever order the SET clause lists them in.
+  const update = lastUpdate();
+  const saved = {};
+  for (const [, col, n] of update.sql.matchAll(/(\w+) = \$(\d+)/g)) saved[col] = update.params[n - 1];
+  assert.deepStrictEqual(saved, {
+    is_24_hours: false,
+    operating_hours: JSON.stringify(fullWeek),
+    delivery_available: true,
+    delivery_radius: 5,
+    website: null,
+    description: null,
+    id: 17,
+  });
+});
+
+it('no delivery sends a null radius, which is saved', async () => {
+  sent.length = 0;
+  const res = fakeRes();
+  await PharmacyController.updateProfile(request({ delivery_available: false, delivery_radius: null }), res);
+  assert.strictEqual(res.statusCode, 200);
+  assert.deepStrictEqual(lastUpdate().params.slice(0, 2), [false, null]);
+});
+
+it('a bad time slot is a 400 that names the day and the slot', async () => {
+  sent.length = 0;
+  const res = fakeRes();
+  await PharmacyController.updateProfile(request({
+    operating_hours: { ...fullWeek, friday: ['08:00-13:00', '2pm-6pm'] },
+  }), res);
+  assert.strictEqual(res.statusCode, 400);
+  assert.strictEqual(res.body.success, false);
+  assert.match(res.body.message, /^Friday: "2pm-6pm" is not a valid time range/);
+  assert.strictEqual(lastUpdate(), undefined);
+});
+
+it('malformed hours, radius or switches are refused before the database', async () => {
+  const bad = [
+    { operating_hours: { funday: [] } },
+    { operating_hours: { monday: '08:00-18:00' } },
+    { operating_hours: ['08:00-18:00'] },
+    { operating_hours: { monday: ['24:00-25:00'] } },
+    { delivery_radius: 'far' },
+    { delivery_radius: -1 },
+    { delivery_radius: '' },
+    { is_24_hours: 'yes' },
+    { delivery_available: 1 },
+  ];
+  for (const body of bad) {
+    sent.length = 0;
+    const res = fakeRes();
+    await PharmacyController.updateProfile(request(body), res);
+    assert.strictEqual(res.statusCode, 400, JSON.stringify(body));
+    assert.strictEqual(lastUpdate(), undefined, JSON.stringify(body));
+  }
+});
+
 (async () => {
   for (const { label, fn } of tests) {
     try {

@@ -29,6 +29,57 @@ const SELF_EDITABLE_FIELDS = [
 // NOT NULL columns: an empty value would fail in the database.
 const REQUIRED_TEXT_FIELDS = ['pharmacy_name', 'first_name', 'last_name', 'city', 'province'];
 
+const WEEK_DAYS = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
+// One opening slot, "HH:MM-HH:MM" on a 24-hour clock.
+const HOURS_SLOT = /^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$/;
+const BOOLEAN_FIELDS = ['is_24_hours', 'delivery_available'];
+
+/**
+ * Null when the profile edit is well formed, else a message the settings
+ * screen can show as is. Catches what would otherwise fail in the database
+ * as a 500. Changes [updateData] in place: a numeric-string radius becomes
+ * a number.
+ */
+function profileProblem(updateData) {
+  for (const key of BOOLEAN_FIELDS) {
+    if (key in updateData && typeof updateData[key] !== 'boolean') {
+      return `${key.replace(/_/g, ' ')} must be true or false`;
+    }
+  }
+
+  if ('delivery_radius' in updateData && updateData.delivery_radius !== null) {
+    const raw = updateData.delivery_radius;
+    const radius = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : raw;
+    if (typeof radius !== 'number' || !Number.isFinite(radius) || radius < 0) {
+      return 'Delivery radius must be a number of kilometres, 0 or more';
+    }
+    updateData.delivery_radius = radius;
+  }
+
+  if ('operating_hours' in updateData && updateData.operating_hours !== null) {
+    const hours = updateData.operating_hours;
+    if (!hours || typeof hours !== 'object' || Array.isArray(hours)) {
+      return "Operating hours must list each day's opening times";
+    }
+    for (const [day, slots] of Object.entries(hours)) {
+      if (!WEEK_DAYS.includes(day)) {
+        return `Unknown day in operating hours: ${day}`;
+      }
+      const label = day.charAt(0).toUpperCase() + day.slice(1);
+      if (!Array.isArray(slots)) {
+        return `${label}'s hours must be a list of times, or empty when closed`;
+      }
+      for (const slot of slots) {
+        if (typeof slot !== 'string' || !HOURS_SLOT.test(slot)) {
+          return `${label}: "${slot}" is not a valid time range. Use HH:MM-HH:MM, e.g. 08:00-17:00`;
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
 class PharmacyController {
   /**
    * Pharmacy Signup/Registration
@@ -600,6 +651,10 @@ class PharmacyController {
             message: `${key.replace(/_/g, ' ')} cannot be empty`
           });
         }
+      }
+      const problem = profileProblem(updateData);
+      if (problem) {
+        return res.status(400).json({ success: false, message: problem });
       }
 
       const updatedPharmacy = await Pharmacy.update(pharmacyId, updateData);
