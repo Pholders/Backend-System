@@ -40,6 +40,22 @@ const doctorProfileImageUpload = multer({
   limits: { fileSize: 5 * 1024 * 1024 },
 });
 
+const pharmacyLogoUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+});
+
+/** A too-large logo is a readable 413, not a generic server error. */
+function handleLogoUploadError(error, req, res, next) {
+  if (error instanceof multer.MulterError) {
+    if (error.code === 'LIMIT_FILE_SIZE') {
+      return res.status(413).json({ success: false, message: 'The logo must be 5 MB or smaller' });
+    }
+    return res.status(400).json({ success: false, message: 'Upload one image in the "logo" field' });
+  }
+  return next(error);
+}
+
 const patientAvatarUpload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 5 * 1024 * 1024 },
@@ -1197,6 +1213,20 @@ router.get('/pharmacy/profile', authMiddleware, requireRole('pharmacy'), Pharmac
  *         description: Invalid input
  */
 router.put('/pharmacy/profile', authMiddleware, requireRole('pharmacy'), PharmacyController.updateProfile);
+
+// Company logo: multipart field "logo" (JPEG, PNG or WEBP, 5 MB max).
+// Stored in profile_image; GET /pharmacy/profile returns it there too.
+router.put(
+  '/pharmacy/profile/logo',
+  authMiddleware,
+  requireRole('pharmacy'),
+  pharmacyLogoUpload.single('logo'),
+  handleLogoUploadError,
+  PharmacyController.uploadLogo
+);
+router.delete('/pharmacy/profile/logo', authMiddleware, requireRole('pharmacy'), PharmacyController.removeLogo);
+// Public, like doctor profile images: logos show on patient-facing lists.
+router.get('/pharmacy/logos/:filename', PharmacyController.serveLogo);
 
 /**
  * @swagger
