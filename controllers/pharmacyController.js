@@ -12,6 +12,41 @@ const emailService = require('../services/emailService');
 const doctorNotifications = require('../services/doctorNotifications');
 const notificationService = require('../services/notificationService');
 const adminNotifications = require('../services/adminNotifications');
+const storage = require('../services/storage');
+const { normalizeSupportedImage } = require('../utils/imageUpload');
+
+// Where pharmacy logos live within the store, whichever driver backs it.
+const PHARMACY_LOGO_FOLDER = 'pharmacy-logos';
+
+function buildLogoUrl(req, filename) {
+  return `${req.protocol}://${req.get('host')}/api/users/pharmacy/logos/${filename}`;
+}
+
+/** The store key behind a logo URL this server issued, else null. */
+function logoStorageKey(logoUrl) {
+  if (typeof logoUrl !== 'string') return null;
+  try {
+    const match = new URL(logoUrl).pathname.match(/\/api\/users\/pharmacy\/logos\/([^/]+)$/);
+    if (!match) return null;
+    const key = `${PHARMACY_LOGO_FOLDER}/${decodeURIComponent(match[1])}`;
+    return storage.isSafeKey(key) ? key : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+/** Removes a replaced or deleted logo. Returns a warning when it could not. */
+async function removeOldLogo(logoUrl) {
+  const key = logoStorageKey(logoUrl);
+  if (!key) return null;
+  try {
+    await storage.remove(key);
+    return null;
+  } catch (error) {
+    console.error('Unable to remove old pharmacy logo:', error);
+    return 'The previous logo could not be removed from storage.';
+  }
+}
 
 /**
  * Pharmacy Controller
@@ -575,6 +610,7 @@ class PharmacyController {
           pharmacies: active.map((p) => ({
             id: p.id,
             name: p.pharmacy_name,
+            logoUrl: p.profile_image || null,
             address: p.address,
             city: p.city,
             province: p.province,
@@ -682,6 +718,136 @@ class PharmacyController {
         message: 'Error updating profile',
         error: error.message
       });
+    }
+  }
+
+  /**
+   * GET /api/users/pharmacy/logos/:filename
+   * Public: logos appear on patient-facing pharmacy lists, so no login. File
+   * names carry a random suffix, so they cannot be guessed.
+   */
+  static async serveLogo(req, res) {
+    try {
+      const key = `${PHARMACY_LOGO_FOLDER}/${req.params.filename}`;
+      if (!storage.isSafeKey(key)) {
+        return res.status(400).json({ success: false, message: 'Invalid path' });
+      }
+
+      let stored;
+      try {
+        stored = await storage.get(key);
+      } catch (error) {
+        if (error && error.code === 'STORAGE_NOT_FOUND') {
+          return res.status(404).json({ success: false, message: 'Logo not found' });
+        }
+        throw error;
+      }
+
+      res.setHeader('Content-Type', stored.contentType || 'image/png');
+      res.setHeader('Cache-Control', 'public, max-age=300');
+      return res.send(stored.buffer);
+    } catch (error) {
+      console.error('Serve pharmacy logo error:', error);
+      return res.status(500).json({ success: false, message: 'Error loading logo' });
+    }
+  }
+
+  /**
+   * PUT /api/users/pharmacy/profile/logo
+   * multipart/form-data, field "logo": a JPEG, PNG or WEBP of at most 5 MB.
+   * Replaces any earlier logo and returns the new URL.
+   */
+  static async uploadLogo(req, res) {
+    let uploadedKey = null;
+
+    try {
+      const pharmacyId = req.user.id;
+      if (!req.file) {
+        return res.status(400).json({ success: false, message: 'Choose an image to upload (field: logo)' });
+      }
+      // Checked from the file's own bytes, not the name or declared type.
+      const image = normalizeSupportedImage(req.file);
+      if (!image) {
+        return res.status(400).json({
+          success: false,
+          message: 'The logo must be a JPEG, PNG or WEBP image'
+        });
+      }
+
+      const pharmacy = await Pharmacy.findById(pharmacyId);
+      if (!pharmacy) {
+        return res.status(404).json({ success: false, message: 'Pharmacy not found' });
+      }
+
+      const suffix = crypto.randomBytes(8).toString('hex');
+      const filename = `pharmacy_${pharmacyId}_${Date.now()}_${suffix}${image.extension}`;
+      uploadedKey = await storage.put(
+        { buffer: req.file.buffer, mimetype: image.mimeType },
+        PHARMACY_LOGO_FOLDER,
+        filename
+      );
+
+      const logoUrl = buildLogoUrl(req, filename);
+      const updated = await Pharmacy.update(pharmacyId, { profile_image: logoUrl });
+      if (!updated) {
+        await storage.remove(uploadedKey);
+        uploadedKey = null;
+        return res.status(404).json({ success: false, message: 'Pharmacy not found' });
+      }
+      uploadedKey = null;
+
+      const warning = await removeOldLogo(pharmacy.profile_image);
+
+      await AuditLog.logSecurityEvent(req, pharmacyId, 'pharmacy', updated.email, 'avatar_updated', 'success');
+
+      return res.status(200).json({
+        success: true,
+        message: 'Logo updated',
+        data: { profile_image: logoUrl },
+        warning
+      });
+    } catch (error) {
+      if (uploadedKey) {
+        try {
+          await storage.remove(uploadedKey);
+        } catch (cleanupError) {
+          console.error('Unable to remove orphaned pharmacy logo:', cleanupError);
+        }
+      }
+      console.error('Upload pharmacy logo error:', error);
+      return res.status(500).json({ success: false, message: 'Error uploading logo' });
+    }
+  }
+
+  /**
+   * DELETE /api/users/pharmacy/profile/logo
+   * Removes the logo. Succeeds, changing nothing, when there is none.
+   */
+  static async removeLogo(req, res) {
+    try {
+      const pharmacyId = req.user.id;
+      const pharmacy = await Pharmacy.findById(pharmacyId);
+      if (!pharmacy) {
+        return res.status(404).json({ success: false, message: 'Pharmacy not found' });
+      }
+      if (!pharmacy.profile_image) {
+        return res.status(200).json({ success: true, message: 'No logo to remove', data: { profile_image: null } });
+      }
+
+      const updated = await Pharmacy.update(pharmacyId, { profile_image: null });
+      const warning = await removeOldLogo(pharmacy.profile_image);
+
+      await AuditLog.logSecurityEvent(req, pharmacyId, 'pharmacy', updated.email, 'avatar_updated', 'success');
+
+      return res.status(200).json({
+        success: true,
+        message: 'Logo removed',
+        data: { profile_image: null },
+        warning
+      });
+    } catch (error) {
+      console.error('Remove pharmacy logo error:', error);
+      return res.status(500).json({ success: false, message: 'Error removing logo' });
     }
   }
 
