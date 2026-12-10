@@ -33,6 +33,10 @@ function buildPharmacyPublic(p) {
     city: p.city,
     province: p.province,
     address: p.address,
+    // Same key the connected doctors in this API use for their photo.
+    profile_image: p.profile_image || null,
+    latitude: p.latitude != null ? Number(p.latitude) : null,
+    longitude: p.longitude != null ? Number(p.longitude) : null,
     is_24_hours: p.is_24_hours,
     delivery_available: p.delivery_available
   };

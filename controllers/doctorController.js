@@ -293,37 +293,23 @@ class DoctorController {
         });
       }
 
-      // Process location data - convert address to coordinates
-      let finalLatitude = null;
-      let finalLongitude = null;
-      let finalClinicAddress = clinic_address;
-
-      try {
-        const locationResult = await GeocodingService.processLocation({
-          clinic_address
-        });
-
-        if (!locationResult.success) {
-          await AuditLog.logSecurityEvent(req, null, 'doctor', email, 'signup', 'failed', `Geocoding error: ${locationResult.error}`);
-          return res.status(400).json({
-            success: false,
-            message: `Unable to geocode clinic address: ${locationResult.error}`,
-            hint: 'Please provide a valid clinic address (e.g., "123 Medical Street, Johannesburg, South Africa")'
-          });
-        }
-
-        finalLatitude = locationResult.latitude;
-        finalLongitude = locationResult.longitude;
-        finalClinicAddress = locationResult.formatted_address;
-      } catch (geoError) {
-        console.error('Geocoding error:', geoError);
-        await AuditLog.logSecurityEvent(req, null, 'doctor', email, 'signup', 'failed', `Geocoding service error: ${geoError.message}`);
-        return res.status(500).json({
-          success: false,
-          message: 'Error processing clinic address location',
-          hint: 'Please ensure your clinic address is complete and valid'
-        });
+      // The exact address is kept as typed. It used to be replaced by the
+      // geocoder's label ("Johannesburg, Gauteng, South Africa"), and a
+      // street address the geocoder could not find refused the signup.
+      const finalClinicAddress = String(clinic_address).trim();
+      const pin = GeocodingService.parsePin(req.body.latitude, req.body.longitude);
+      if (pin.error) {
+        return res.status(400).json({ success: false, message: pin.error });
       }
+      const location = await GeocodingService.resolveLocation({
+        pin,
+        address: finalClinicAddress,
+        suburb: req.body.suburb,
+        city,
+        province
+      });
+      const finalLatitude = location.latitude;
+      const finalLongitude = location.longitude;
 
       // Hash password
       const saltRounds = 10;
@@ -362,8 +348,12 @@ class DoctorController {
           location_info: {
             latitude: finalLatitude,
             longitude: finalLongitude,
-            clinic_address: finalClinicAddress
-          }
+            clinic_address: finalClinicAddress,
+            precision: location.precision
+          },
+          ...(GeocodingService.locationWarning(location.precision)
+            ? { location_warning: GeocodingService.locationWarning(location.precision) }
+            : {})
         }
       });
 
@@ -1224,47 +1214,59 @@ class DoctorController {
       // profile update over it would block a doctor from correcting their own
       // details. The city is tried as a fallback, and the response says
       // whether the pin actually moved.
+      //
+      // An exact pin (latitude + longitude, from a map or the device) is
+      // stored as given. Without one, the address is placed approximately.
       let locationUpdated = false;
+      let locationPrecision;
       let locationWarning = null;
 
-      const movedPractice =
-        updateData.clinic_address !== undefined ||
-        updateData.city !== undefined ||
-        updateData.province !== undefined;
+      const pinSent = 'latitude' in updateData || 'longitude' in updateData;
+      const pin = GeocodingService.parsePin(updateData.latitude, updateData.longitude);
+      if (pin.error) {
+        return res.status(400).json({ success: false, message: pin.error });
+      }
+      delete updateData.latitude;
+      delete updateData.longitude;
 
-      if (movedPractice && updateData.latitude === undefined) {
+      const movedPractice = ['clinic_address', 'address', 'suburb', 'city', 'province']
+        .some((key) => updateData[key] !== undefined);
+
+      if (pinSent || movedPractice) {
         const existing = await Doctor.findById(doctorId);
-        const address = updateData.clinic_address ?? (existing && existing.clinic_address);
-        const city = updateData.city ?? (existing && existing.city);
-        const province = updateData.province ?? (existing && existing.province);
+        // A client that echoes the whole profile sends the stored pin back
+        // with the new address. That is the old spot, not a new pin.
+        const echoedPin = pin.provided && movedPractice && existing
+          && GeocodingService.sameSpot(pin.latitude, pin.longitude, existing.latitude, existing.longitude);
 
-        // Most precise first, then progressively coarser.
-        const candidates = [
-          address,
-          [city, province, 'South Africa'].filter(Boolean).join(', '),
-        ].filter((value) => value && String(value).trim());
+        if (pin.provided && !echoedPin) {
+          updateData.latitude = pin.latitude;
+          updateData.longitude = pin.longitude;
+          locationUpdated = true;
+          locationPrecision = 'exact';
+        } else if (movedPractice || (pinSent && !pin.provided)) {
+          const pick = (key) => updateData[key] ?? (existing && existing[key]);
+          const location = await GeocodingService.resolveLocation({
+            pin: null,
+            address: pick('clinic_address') || pick('address'),
+            suburb: pick('suburb'),
+            city: pick('city'),
+            province: pick('province')
+          });
+          const clearedPin = pinSent && !pin.provided;
 
-        for (const candidate of candidates) {
-          try {
-            const result = await GeocodingService.processLocation({
-              clinic_address: candidate
-            });
-            if (result.success) {
-              updateData.latitude = result.latitude;
-              updateData.longitude = result.longitude;
-              locationUpdated = true;
-              break;
-            }
-          } catch (geoError) {
-            console.error('Geocoding error on profile update:', geoError);
+          if (location.precision || clearedPin) {
+            updateData.latitude = location.latitude;
+            updateData.longitude = location.longitude;
+            locationUpdated = true;
+            locationPrecision = location.precision;
+            locationWarning = GeocodingService.locationWarning(location.precision);
+          } else {
+            locationWarning =
+              'The practice address is saved exactly as you entered it, but it could not be '
+              + 'placed on the map, so your map location is unchanged. Drop a pin on the map '
+              + 'to set your exact location.';
           }
-        }
-
-        if (!locationUpdated) {
-          locationWarning =
-            'The practice address could not be placed on the map, so your '
-            + 'location is unchanged. Patients will still find you at your '
-            + 'previous address.';
         }
       }
 
@@ -1293,6 +1295,7 @@ class DoctorController {
         success: true,
         message: 'Profile updated successfully',
         location_updated: locationUpdated,
+        ...(locationPrecision !== undefined ? { location_precision: locationPrecision } : {}),
         ...(locationWarning ? { location_warning: locationWarning } : {}),
         data: updatedDoctor
       });
