@@ -40,7 +40,11 @@ class AppointmentController {
             consultationFee: doc.consultation_fee,
             profileImage: doc.profile_image,
             phone: doc.phone,
-            address: doc.address,
+            // Signup fills clinic_address; the older address column is
+            // usually empty.
+            address: doc.clinic_address || doc.address || null,
+            latitude: doc.latitude != null ? Number(doc.latitude) : null,
+            longitude: doc.longitude != null ? Number(doc.longitude) : null,
             bio: doc.bio,
             rating: {
               averageRating: parseFloat(ratingStats.average_rating) || 0,
@@ -362,7 +366,7 @@ class AppointmentController {
           consultationFee: appointment.consultation_fee,
           status: appointment.status,
           clinicName: doctor.clinic_name,
-          clinicAddress: doctor.address,
+          clinicAddress: doctor.clinic_address || doctor.address || null,
           clinicPhone: doctor.phone
         }
       });

@@ -27,17 +27,33 @@
 **Request Body:**
 ```json
 {
+  "pharmacy_name": "City Pharmacy",
+  "first_name": "Thandi",
+  "last_name": "Nkosi",
   "email": "pharmacy@example.com",
+  "phone": "+27821234567",
   "password": "SecurePassword123!",
-  "pharmacyName": "City Pharmacy",
-  "registrationNumber": "PHM-2024-001",
-  "licenseNumber": "LIC-123456",
-  "address": "123 Main St, City",
-  "phone": "+1234567890",
-  "city": "New York",
-  "country": "USA"
+  "license_number": "LIC-123456",
+  "city": "Johannesburg",
+  "province": "Gauteng",
+  "address": "123 Main Street, Bryanston, Johannesburg"
 }
 ```
+
+All fields above are required. `address` is the pharmacy's exact physical address and is **stored exactly as typed**.
+
+**Exact location (optional):** also send `latitude` and `longitude` (numbers or numeric strings, both together), from a map pin or the device's location, to set the pharmacy's exact spot on the map. Without them the address is placed **approximately** (suburb or town, within the province): the geocoder does not know street addresses. Signup is never refused because of location. The response's `data.location_info.precision` is `"exact"`, `"approximate"` or `null` (not on the map), and a `location_warning` explains anything short of exact.
+
+**Changing it later:** `PUT /users/pharmacy/profile` accepts `address`, `city`, `province` and `latitude`/`longitude` (the same rules apply to doctors on `PUT /users/doctor/profile` with `clinic_address`).
+
+| Sent | Result |
+|---|---|
+| `latitude` + `longitude` | Exact pin stored (`location_precision: "exact"`) |
+| New `address` (or city/province) without a new pin | Address saved as typed; map location re-placed approximately |
+| `latitude: null, longitude: null` | Pin removed; address placed approximately if possible |
+| Only one of `latitude` / `longitude`, or out of range | `400` |
+
+The response includes `location_updated`, `location_precision` when the location was worked out, and `location_warning` when it is not exact. Sending back the stored pin unchanged together with a new address counts as no pin, so the location follows the new address.
 
 **Response (201 Created):**
 ```json

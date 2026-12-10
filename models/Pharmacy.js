@@ -191,7 +191,9 @@ class Pharmacy {
    */
   static async findByCity(city) {
     const result = await query(
-      'SELECT * FROM pharmacies WHERE city = $1 AND status = $2 ORDER BY name',
+      // The old `name` column was dropped (restructurePharmaciesTable), so
+      // ordering by it failed every city search.
+      'SELECT * FROM pharmacies WHERE LOWER(TRIM(city)) = LOWER(TRIM($1)) AND status = $2 ORDER BY pharmacy_name',
       [city, 'active']
     );
     return result.rows;
@@ -201,20 +203,25 @@ class Pharmacy {
    * Find nearby pharmacies using coordinates
    */
   static async findNearby(latitude, longitude, radiusKm = 10) {
+    // Postgres cannot filter on a SELECT alias (the old HAVING distance < $3
+    // was an error), so the distance is worked out in a subquery first.
+    // LEAST/GREATEST keep acos inside [-1, 1] against rounding at distance 0.
     const searchQuery = `
-      SELECT *,
-        (
-          6371 * acos(
-            cos(radians($1)) * cos(radians(latitude)) *
-            cos(radians(longitude) - radians($2)) +
-            sin(radians($1)) * sin(radians(latitude))
-          )
-        ) AS distance
-      FROM pharmacies
-      WHERE status = 'active'
-        AND latitude IS NOT NULL
-        AND longitude IS NOT NULL
-      HAVING distance < $3
+      SELECT * FROM (
+        SELECT *,
+          (
+            6371 * acos(LEAST(1, GREATEST(-1,
+              cos(radians($1)) * cos(radians(latitude)) *
+              cos(radians(longitude) - radians($2)) +
+              sin(radians($1)) * sin(radians(latitude))
+            )))
+          ) AS distance
+        FROM pharmacies
+        WHERE status = 'active'
+          AND latitude IS NOT NULL
+          AND longitude IS NOT NULL
+      ) nearby
+      WHERE distance < $3
       ORDER BY distance
     `;
 
@@ -227,7 +234,7 @@ class Pharmacy {
    */
   static async findWithDelivery() {
     const result = await query(
-      'SELECT * FROM pharmacies WHERE delivery_available = true AND status = $1 ORDER BY name',
+      'SELECT * FROM pharmacies WHERE delivery_available = true AND status = $1 ORDER BY pharmacy_name',
       ['active']
     );
     return result.rows;
@@ -259,21 +266,24 @@ class Pharmacy {
       license_number,
       city,
       province,
+      address = null,
+      latitude = null,
+      longitude = null,
       status = 'pending_verification'
     } = pharmacyData;
 
     const insertQuery = `
       INSERT INTO pharmacies (
         pharmacy_name, first_name, last_name, email, password_hash,
-        phone, license_number, city, province, status
+        phone, license_number, city, province, address, latitude, longitude, status
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
       RETURNING *
     `;
 
     const values = [
       pharmacy_name, first_name, last_name, email, password_hash,
-      phone, license_number, city, province, status
+      phone, license_number, city, province, address, latitude, longitude, status
     ];
 
     const result = await query(insertQuery, values);

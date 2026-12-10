@@ -1,4 +1,5 @@
 const { query } = require('../config/db');
+const { pharmacyCard } = require('../utils/pharmacyCard');
 
 /**
  * Order Model
@@ -265,9 +266,23 @@ class Order {
   static async enrichOrders(orders) {
     if (!Array.isArray(orders) || orders.length === 0) return orders || [];
 
+    // The pharmacy filling each order, so the patient app can show where to
+    // collect it: name, physical address and logo.
+    const pharmacyIds = [...new Set(orders.map((o) => o.pharmacy_id).filter(Boolean))];
+    const pharmacyById = new Map();
+    if (pharmacyIds.length) {
+      const ph = await query(
+        `SELECT id, pharmacy_name, address, city, province, phone, profile_image, latitude, longitude
+           FROM pharmacies WHERE id = ANY($1::int[])`,
+        [pharmacyIds]
+      );
+      for (const row of ph.rows) pharmacyById.set(Number(row.id), pharmacyCard(row));
+    }
+    const withPharmacy = (o) => ({ ...o, pharmacy: pharmacyById.get(Number(o.pharmacy_id)) || null });
+
     const ids = [...new Set(orders.map((o) => o.prescription_id).filter(Boolean))];
     if (ids.length === 0) {
-      return orders.map((o) => ({ ...o, prescription: null, patient: null }));
+      return orders.map((o) => ({ ...withPharmacy(o), prescription: null, patient: null }));
     }
 
     const sql = `
@@ -302,9 +317,9 @@ class Order {
 
     return orders.map((o) => {
       const p = byId.get(Number(o.prescription_id));
-      if (!p) return { ...o, prescription: null, patient: null };
+      if (!p) return { ...withPharmacy(o), prescription: null, patient: null };
       return {
-        ...o,
+        ...withPharmacy(o),
         prescription: {
           id: p.id,
           prescription_number: p.prescription_number,

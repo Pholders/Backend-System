@@ -13,6 +13,8 @@ const doctorNotifications = require('../services/doctorNotifications');
 const notificationService = require('../services/notificationService');
 const adminNotifications = require('../services/adminNotifications');
 const storage = require('../services/storage');
+const GeocodingService = require('../services/geocodingService');
+const { pharmacyCard } = require('../utils/pharmacyCard');
 const { normalizeSupportedImage } = require('../utils/imageUpload');
 
 // Where pharmacy logos live within the store, whichever driver backs it.
@@ -130,15 +132,16 @@ class PharmacyController {
         password,
         license_number,
         city,
-        province
+        province,
+        address
       } = req.body;
 
       // Validate required fields
-      if (!pharmacy_name || !first_name || !last_name || !email || !phone || !password || !license_number || !city || !province) {
+      if (!pharmacy_name || !first_name || !last_name || !email || !phone || !password || !license_number || !city || !province || !address || !String(address).trim()) {
         await AuditLog.logSecurityEvent(req, null, 'pharmacy', email, 'signup', 'failed', 'Missing required fields');
         return res.status(400).json({
           success: false,
-          message: 'All fields are required: pharmacy_name, first_name, last_name, email, phone, password, license_number, city, province'
+          message: 'All fields are required: pharmacy_name, first_name, last_name, email, phone, password, license_number, city, province, address'
         });
       }
 
@@ -184,6 +187,21 @@ class PharmacyController {
         });
       }
 
+      // The exact physical address is kept as typed. An exact pin (from a
+      // map or the device) sets the map location; without one the address
+      // is placed approximately. Geocoding never refuses the signup: the
+      // geocoder knows towns and suburbs, not streets.
+      const finalAddress = String(address).trim();
+      const pin = GeocodingService.parsePin(req.body.latitude, req.body.longitude);
+      if (pin.error) {
+        return res.status(400).json({ success: false, message: pin.error });
+      }
+      const location = await GeocodingService.resolveLocation({
+        pin, address: finalAddress, city, province
+      });
+      const finalLatitude = location.latitude;
+      const finalLongitude = location.longitude;
+
       // Hash password for temporary storage
       const saltRounds = 10;
       const password_hash = await bcrypt.hash(password, saltRounds);
@@ -198,6 +216,9 @@ class PharmacyController {
         license_number,
         city,
         province,
+        address: finalAddress,
+        latitude: finalLatitude,
+        longitude: finalLongitude,
         password_hash,
         status: 'pending_verification'
       });
@@ -218,6 +239,15 @@ class PharmacyController {
         data: {
           email: email,
           pharmacy_name: pharmacy_name,
+          location_info: {
+            latitude: finalLatitude,
+            longitude: finalLongitude,
+            address: finalAddress,
+            precision: location.precision
+          },
+          ...(GeocodingService.locationWarning(location.precision)
+            ? { location_warning: GeocodingService.locationWarning(location.precision) }
+            : {}),
           message: 'Check your email for the OTP code (valid for 10 minutes)',
           nextStep: 'Call /api/users/pharmacy/verify-otp with email and otp_code'
         }
@@ -608,15 +638,7 @@ class PharmacyController {
         data: {
           total: active.length,
           pharmacies: active.map((p) => ({
-            id: p.id,
-            name: p.pharmacy_name,
-            logoUrl: p.profile_image || null,
-            address: p.address,
-            city: p.city,
-            province: p.province,
-            phone: p.phone,
-            latitude: p.latitude,
-            longitude: p.longitude,
+            ...pharmacyCard(p),
             deliveryAvailable: p.delivery_available === true,
             ...(p.distance !== undefined
               ? { distanceKm: parseFloat(Number(p.distance).toFixed(2)) }
@@ -677,8 +699,19 @@ class PharmacyController {
       for (const key of SELF_EDITABLE_FIELDS) {
         if (req.body && req.body[key] !== undefined) updateData[key] = req.body[key];
       }
-      if (Object.keys(updateData).length === 0) {
+      // The exact map pin is read on its own: it is validated here, never
+      // written straight through.
+      const body = req.body || {};
+      const pinSent = body.latitude !== undefined || body.longitude !== undefined;
+      const pin = GeocodingService.parsePin(body.latitude, body.longitude);
+      if (pin.error) {
+        return res.status(400).json({ success: false, message: pin.error });
+      }
+      if (Object.keys(updateData).length === 0 && !pinSent) {
         return res.status(400).json({ success: false, message: 'Nothing to update' });
+      }
+      if ('address' in updateData && updateData.address !== null && typeof updateData.address !== 'string') {
+        return res.status(400).json({ success: false, message: 'address must be text' });
       }
       for (const key of REQUIRED_TEXT_FIELDS) {
         if (key in updateData && !String(updateData[key] ?? '').trim()) {
@@ -693,7 +726,52 @@ class PharmacyController {
         return res.status(400).json({ success: false, message: problem });
       }
 
-      const updatedPharmacy = await Pharmacy.update(pharmacyId, updateData);
+      // Where the pharmacy is on the map, as the doctor profile does it. An
+      // exact pin is stored as given; when the address moves without one it
+      // is placed approximately. This never fails the save.
+      let locationUpdated = false;
+      let locationPrecision;
+      let locationWarning = null;
+
+      const moved = ['address', 'city', 'province'].some((key) => key in updateData);
+
+      if (pinSent || moved) {
+        const existing = await Pharmacy.findById(pharmacyId);
+        // A client that echoes the whole profile sends the stored pin back
+        // with the new address. That is the old spot, not a new pin.
+        const echoedPin = pin.provided && moved && existing
+          && GeocodingService.sameSpot(pin.latitude, pin.longitude, existing.latitude, existing.longitude);
+
+        if (pin.provided && !echoedPin) {
+          updateData.latitude = pin.latitude;
+          updateData.longitude = pin.longitude;
+          locationUpdated = true;
+          locationPrecision = 'exact';
+        } else if (moved || (pinSent && !pin.provided)) {
+          const pick = (key) => updateData[key] ?? (existing && existing[key]);
+          const location = await GeocodingService.resolveLocation({
+            pin: null, address: pick('address'), city: pick('city'), province: pick('province')
+          });
+          const clearedPin = pinSent && !pin.provided;
+
+          if (location.precision || clearedPin) {
+            updateData.latitude = location.latitude;
+            updateData.longitude = location.longitude;
+            locationUpdated = true;
+            locationPrecision = location.precision;
+            locationWarning = GeocodingService.locationWarning(location.precision);
+          } else {
+            locationWarning =
+              'The pharmacy address is saved exactly as you entered it, but it could not be '
+              + 'placed on the map, so your map location is unchanged. Drop a pin on the map '
+              + 'to set your exact location.';
+          }
+        }
+      }
+
+      const updatedPharmacy = Object.keys(updateData).length > 0
+        ? await Pharmacy.update(pharmacyId, updateData)
+        : await Pharmacy.findById(pharmacyId);
       if (!updatedPharmacy) {
         return res.status(404).json({
           success: false,
@@ -708,6 +786,9 @@ class PharmacyController {
       res.status(200).json({
         success: true,
         message: 'Profile updated successfully',
+        location_updated: locationUpdated,
+        ...(locationPrecision !== undefined ? { location_precision: locationPrecision } : {}),
+        ...(locationWarning ? { location_warning: locationWarning } : {}),
         data: updatedPharmacy
       });
 

@@ -1,6 +1,7 @@
  const { query, pool } = require('../config/db');
 const crypto = require('crypto');
 const PrescriptionMedicationService = require('../services/prescriptionMedicationService');
+const { PHARMACY_CARD_JSON } = require('../utils/pharmacyCard');
 
 /**
  * Prescription Model
@@ -320,6 +321,7 @@ class Prescription {
         SELECT p.id, p.prescription_number, p.diagnosis, p.signature_status, p.created_at,
                p.prescriber_name, p.doctor_id, p.is_revoked, p.appointment_id,
                p.claimed_at, p.claimed_by_pharmacy_name, p.claim_expires_at,
+               ${PHARMACY_CARD_JSON('cph')} AS claimed_pharmacy,
                ${STATUS_SQL('p')} AS status,
                COALESCE(p.dispensed_at, (SELECT MAX(o.completed_at) FROM orders o
                   WHERE o.prescription_id = p.id AND o.status = 'picked_up')) AS dispensed_at,
@@ -328,6 +330,8 @@ class Prescription {
                   WHERE o.prescription_id = p.id AND o.status = 'picked_up'
                   ORDER BY o.completed_at DESC NULLS LAST LIMIT 1)) AS dispensed_pharmacy
         FROM prescriptions p
+        -- claimed_by_pharmacy_id is a text column holding the pharmacy's id.
+        LEFT JOIN pharmacies cph ON cph.id::text = p.claimed_by_pharmacy_id
         WHERE p.patient_id = $1 AND p.is_revoked = FALSE
       ) rx
       WHERE $4::text[] IS NULL OR rx.status = ANY($4::text[])

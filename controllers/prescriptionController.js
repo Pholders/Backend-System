@@ -14,6 +14,8 @@ const PrescriptionPdfService = require('../services/prescriptionPdfService');
 const storage = require('../services/storage');
 const { pool } = require('../config/db');
 const crypto = require('crypto');
+const Pharmacy = require('../models/Pharmacy');
+const { pharmacyCard } = require('../utils/pharmacyCard');
 
 /**
  * Prescription Controller
@@ -484,6 +486,8 @@ class PrescriptionController {
       qrActive: PrescriptionController.qrUsable(p.status),
       claimedAt: p.claimed_at || null,
       claimedAtPharmacy: p.claimed_by_pharmacy_name || null,
+      // The same pharmacy in full: address and logo for the patient app.
+      claimedPharmacy: pharmacyCard(p.claimed_pharmacy),
       claimExpiresAt: p.claim_expires_at || null,
       dispensedAt: p.dispensed_at || null,
       dispensedBy: p.dispensed_pharmacy || null,
@@ -578,6 +582,18 @@ class PrescriptionController {
 
       const lifecycle = await Prescription.getStatus(prescription.id);
 
+      // The pharmacy holding the claim, with its address and logo. A lookup
+      // problem must not cost the patient their prescription, so it is null
+      // rather than an error.
+      let claimedPharmacy = null;
+      if (prescription.claimed_by_pharmacy_id && /^\d+$/.test(String(prescription.claimed_by_pharmacy_id))) {
+        try {
+          claimedPharmacy = pharmacyCard(await Pharmacy.findById(Number(prescription.claimed_by_pharmacy_id)));
+        } catch (lookupError) {
+          console.warn('⚠️ Could not load claimed pharmacy:', lookupError.message);
+        }
+      }
+
       // Safely parse digital signature
       let parsedCertificate = null;
       if (prescription.digital_signature) {
@@ -640,6 +656,7 @@ class PrescriptionController {
             claim: {
               claimedAt: prescription.claimed_at || null,
               pharmacy: prescription.claimed_by_pharmacy_name || null,
+              pharmacyDetails: claimedPharmacy,
               expiresAt: prescription.claim_expires_at || null
             },
             dispensing: lifecycle.status === 'dispensed'

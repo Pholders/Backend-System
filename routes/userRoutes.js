@@ -1098,14 +1098,40 @@ router.get('/doctors/:doctorId/availability', authMiddleware, requireRole('patie
  *         application/json:
  *           schema:
  *             type: object
+ *             required: [pharmacy_name, first_name, last_name, email, phone, password, license_number, city, province, address]
  *             properties:
- *               name:
+ *               pharmacy_name:
+ *                 type: string
+ *               first_name:
+ *                 type: string
+ *               last_name:
  *                 type: string
  *               email:
  *                 type: string
+ *               phone:
+ *                 type: string
  *               password:
  *                 type: string
+ *               license_number:
+ *                 type: string
+ *               city:
+ *                 type: string
+ *               province:
+ *                 type: string
+ *               address:
+ *                 type: string
+ *                 description: Exact physical address, stored as typed. Placed approximately on the map unless latitude/longitude are sent.
+ *                 example: 123 Main Street, Bryanston, Johannesburg
+ *               latitude:
+ *                 type: number
+ *                 description: Optional exact pin (with longitude), e.g. from a map or the device
+ *                 example: -26.0521
+ *               longitude:
+ *                 type: number
+ *                 example: 28.0280
  *     responses:
+ *       200:
+ *         description: Signup started; OTP sent to verify the email
  *       201:
  *         description: Pharmacy signed up successfully
  *       400:
